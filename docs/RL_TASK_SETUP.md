@@ -1,0 +1,215 @@
+# CReF Unitree G1 RL Task Setup Summary
+
+This document summarizes the complete reinforcement learning task configuration for reproducing **CReF** (`docs/2603.29452v1.pdf`) on the **Unitree G1** in `CReF-mjlab`.
+
+Primary configuration sources:
+- Environment & MDP config: `src/cref_mjlab/tasks/g1_cref_env_cfg.py`
+- Task registry: `src/cref_mjlab/tasks/__init__.py`
+- Robot & hardware constants: `src/cref_mjlab/robots/g1.py`, `src/cref_mjlab/assets/robots/g1/g1_model.json`
+- Depth & raycast sensors: `src/cref_mjlab/sensors/depth_buffer.py`, `src/cref_mjlab/sensors/raycast_patterns.py`
+- Rewards & foothold placement: `src/cref_mjlab/mdp/rewards.py`, `src/cref_mjlab/mdp/foothold.py`
+- Commands, terminations, curriculums: `src/cref_mjlab/mdp/commands.py`, `src/cref_mjlab/mdp/terminations.py`, `src/cref_mjlab/mdp/curriculums.py`
+- Terrains: `src/cref_mjlab/terrains/config.py`, `stairs.py`, `gap.py`, `platform.py`
+- Policy, critic, PPO & eval utils: `src/cref_mjlab/rl/config.py`, `modules.py`, `actor.py`, `ppo.py`, `eval_utils.py`
+
+---
+
+## 1. Registered Tasks & Variants
+
+| Task ID | Actor Ablation | Foothold Reward | Purpose |
+| :--- | :--- | :--- | :--- |
+| `CReF-G1-Full` | `full` (Cross-Attn + GRF + GRU + Highway Gate) | Foothold placement (Eq. 17–23) | Full CReF method |
+| `CReF-G1-NoCrossAttn` | `no_cross_attn` (mean-pooled depth tokens) | Foothold placement (Eq. 17–23) | Table II / III ablation |
+| `CReF-G1-NoGRF` | `no_grf` (matched residual MLP block) | Foothold placement (Eq. 17–23) | Table II / III ablation |
+| `CReF-G1-NoHighwayGate` | `no_highway_gate` (direct GRU readout) | Foothold placement (Eq. 17–23) | Table II / III ablation |
+| `CReF-G1-FCQR` | `full` | FCQR penalty baseline | Fig. 4 foothold comparison |
+
+---
+
+## 2. Simulation, Timing & Episode Settings
+
+| Parameter | Value | Notes |
+| :--- | :--- | :--- |
+| Physics timestep (`physics_dt_s`) | `0.005 s` (200 Hz) | From `g1_model.json` |
+| Control decimation | `4` | Policy step `step_dt = 0.02 s` (**50 Hz**) |
+| Episode length (`episode_length_s`) | `20.0 s` | `1000` control steps per episode |
+| Default `num_envs` | `4096` | Training default (overridable via `--env.scene.num-envs`) |
+| `env_spacing` | `2.5 m` | Used for plane terrains; generator uses grid origins |
+| `nconmax` | `256` | MuJoCo-Warp max contacts per world |
+| `contact_sensor_maxmatch` | `500` | MuJoCo-Warp contact match buffer |
+| `ccd_iterations` | `500` | MuJoCo convex collision iterations |
+| `scale_rewards_by_dt` | `True` | Standard MJLab reward integration (`r * step_dt`) |
+
+---
+
+## 3. Robot Hardware & Action Space
+
+- **Robot model**: Unitree G1 29-DoF (`g1_29dof_rev_1_0.urdf`, SHA-256 verified), initialized at `pos = (0.0, 0.0, 0.8)`, `quat_xyzw = (0.0, 0.0, 0.0, 1.0)`.
+- **Actuators**: All 29 joints use `BuiltinMotorActuatorCfg` with `effort_limits_nm`, `joint_armature`, and `soft_joint_pos_limit_factor = 0.95` from `g1_model.json`.
+- **Policy action space (`lower_body_pos`, `G1LowerBodyPdAction`)**: **$n_a = 15$ DoFs** (`lower_body_joint_names`: 12 leg joints + 3 waist joints).
+- **Action parameterization**:
+  - `q_target_lower = q0_lower + 0.25 * clip(a_t, -100.0, 100.0)` (`action_scale = 0.25`, `action_clip = 100.0`).
+  - Upper-body 14 arm joints (`upper_body_joint_names`) are held at their nominal standing pose `q0_upper = 0.0` via physics-rate PD.
+  - Action delay randomization is disabled (`randomize_delay = False`).
+  - Low-level physics-rate torque: `tau = clip(kp * (q_target - q) - kd * qdot, -effort_limit, effort_limit)`.
+
+| Joint Group | Count | `kp` (N·m/rad) | `kd` (N·m·s/rad) | Effort Limit (N·m) | Vel Limit (rad/s) | Nominal `q0` (rad) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Hip pitch / yaw | 4 | `100.0` | `2.0` | `88.0` | `32.0` | `-0.1` (pitch), `0.0` (yaw) |
+| Hip roll | 2 | `100.0` | `2.0` | `139.0` | `20.0` | `0.0` |
+| Knee | 2 | `150.0` | `4.0` | `139.0` | `20.0` | `0.3` |
+| Ankle pitch / roll | 4 | `40.0` | `2.0` | `35.0` | `30.0` | `-0.2` (pitch), `0.0` (roll) |
+| Waist yaw | 1 | `200.0` | `5.0` | `88.0` | `32.0` | `0.0` |
+| Waist roll / pitch | 2 | `40.0` | `5.0` | `35.0` | `30.0` | `0.0` |
+| Shoulders / elbows (held) | 10 | `40.0` | `1.0` | `25.0` | `37.0` | `0.0` |
+| Wrists (held) | 4 | `40.0` | `1.0` | `5.0` | `22.0` | `0.0` |
+
+---
+
+## 4. Sensors
+
+| Sensor Name | Type | Attachment / Frame | Configuration |
+| :--- | :--- | :--- | :--- |
+| `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.701336, 0.092259, -0.092333, -0.700778)` | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0,)` (terrain + robot collision self-occlusion) |
+| `terrain_scan` | `RayCastSensorCfg` | `robot/pelvis`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.6, 1.0), resolution=0.1, offset=(0.2, 0.0), z_offset=1.0)` (`17 × 11 = 187` rays), `max_distance=6.0`, terrain only (`group 0`) |
+| `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.035, 0, -0.03)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`) |
+| `feet_ground_contact` | `ContactSensorCfg` | `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain` | `fields=("found", "force")`, `reduce="netforce"` (world frame, vertical ground load via `|F_z|`), `num_slots=1`, `track_air_time=True` |
+
+---
+
+## 5. Observations
+
+Four observation groups are output as a `TensorDict`:
+
+| Group | Consumer | Shape | Corruption | Terms & Details |
+| :--- | :--- | :---: | :---: | :--- |
+| `proprio` | Actor & Estimator | `(54,)` | Enabled in train (`False` in play) | `base_ang_vel` (3, `U(-0.2, 0.2)`), `projected_gravity` (3, `U(-0.05, 0.05)`), `command` (3), `lower_body_joint_pos_rel` (15, `U(-0.01, 0.01)`), `lower_body_joint_vel` (15, `U(-1.5, 1.5)`), `last_action` (15) |
+| `depth` | Actor & Estimator | `(1, 48, 64)` | Disabled (no synthetic depth noise) | `DepthObservationTerm`: **20 Hz** sample-and-hold; misses (`<= 0.0`) remapped to `d_max = 3.0 m`, clamped to `[0.1, 3.0] m`, normalized `raw / 3.0 - 0.5` |
+| `critic` | Asymmetric Critic | `(244,)` | Disabled | Noise-free `proprio` terms (54) + `base_lin_vel` (3, ground-truth body frame) + `terrain_height_scan` (187, scaled by `0.2`) |
+| `priv_base_lin_vel` | Velocity Estimator Loss | `(3,)` | Disabled | Ground-truth body-frame `base_lin_vel` supervising $\hat{v}_t$ via $\ell_2$ loss |
+
+---
+
+## 6. Commands (`twist`)
+
+Configured via `UniformVelocityCommandCfg` (`src/cref_mjlab/mdp/commands.py`):
+
+| Field | Value | Notes |
+| :--- | :--- | :--- |
+| `lin_vel_x` range | `(-0.3, 1.0) m/s` | Asymmetric range favoring forward traversal |
+| `lin_vel_y` range | `(-0.3, 0.3) m/s` | Lateral velocity |
+| `ang_vel_z` range | `(-0.5, 0.5) rad/s` | Yaw rate |
+| `resampling_time_range` | `(4.0, 8.0) s` | Resampled within episodes |
+| `rel_standing_envs` | `0.1` | 10% zero-velocity standing environments |
+| `rel_forward_envs` | `0.6` | 60% pure forward commands (`v_x >= 0.3`, `v_y = 0`, `omega_z = 0`) |
+| `heading_command` | `False` | Direct yaw velocity command |
+
+---
+
+## 7. Reward Functions (Table I + Foothold Placement)
+
+All **21 terms** from Table I of the paper, with G1-native geometry targets (`TARGET_BASE_HEIGHT = 0.75 m`, `TARGET_FEET_Y_DISTANCE = 0.24 m`):
+
+| Term Name | Expression / Implementation | Weight | Key Constants / Notes |
+| :--- | :--- | :---: | :--- |
+| `lin_vel_tracking` | $\exp(-(\mathbb{I}_s \|e_v\|_1 + (1-\mathbb{I}_s)\|e_v\|_2^2)/\sigma_v)$ | `2.5` | $\sigma_v = 0.25$, $v_s = 0.2\text{ m/s}$ |
+| `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `1.5` | $\sigma_\omega = 0.25$ |
+| `orientation` | $\exp(-10 \|r_{xy}^{\text{grav}}\|_2)$ | `1.0` | Body projected gravity XY norm |
+| `feet_contact` | $\mathbb{I}_{\text{stand}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | $u_s = 0.1\text{ m/s}$, 10-step (`0.2 s`) single-foot history |
+| `feet_y_distance` | $\exp(-10 \|d_y^{\text{feet}} - 0.24\|)$ | `0.1` | Yaw-invariant lateral ankle separation |
+| `foothold_placement` | $\sum_f I_{\text{td}}^f \exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | Replaced by `foothold_fcqr` (`-2.0`, `foot_radius = 0.12 m`) in `CReF-G1-FCQR` |
+| `base_height` | $\exp(-10 \|(z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.75\|)$ (Eq. 5) | `0.8` | Support threshold $|F_z^f| > 1\text{ N}$; zero-contact fallback $\min(z^f)$ |
+| `lin_vel_z` | $v_z^2$ | `-1.0` | Base vertical velocity |
+| `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | Base roll/pitch angular velocity |
+| `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | 15 controlled lower-body joints |
+| `action_rate` | $\|a_t - a_{t-1}\|^2$ | `-0.01` | First-order action difference |
+| `action_smoothness` | $\|a_t - 2a_{t-1} + a_{t-2}\|^2$ | `-0.01` | Second-order action difference |
+| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f (0.5 - T_{\text{air}}^f)$ | `-2.5` | Target air time `0.5 s` |
+| `foot_slip` | $\sum_f \mathbb{I}(\|F^f\| > 5) \|v_{xy}^f\|$ | `-0.2` | Planar foot slip speed during `> 5 N` contact |
+| `foot_impact_acc` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|\dot{v}_z^f\| - a_0]_+$ | `-0.5` | $a_0 = 25.0\text{ m/s}^2$ |
+| `foot_impact_vel` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|v_z^f\| - v_0]_+$ | `-1.5` | $v_0 = 0.5\text{ m/s}$ |
+| `dof_pos_limits` | $\sum_j ([q_j^{\min} - q_j]_+ + [q_j - q_j^{\max}]_+)$ | `-10.0` | Soft limits (`0.95` factor) on 15 lower-body DoFs |
+| `dof_vel_limits` | $\sum_j [\|\dot{q}_j\| - \dot{q}_j^{\max}]_+$ | `-0.6` | Velocity limits from `g1_model.json` on 15 DoFs |
+| `hip_pos` | $\sum_{j \in \mathcal{J}_{\text{hip } x/z}} (q_j - q_j^0)^2$ | `-7.0` | Left/right hip roll & yaw joints |
+| `ankle_pos` | $\sum_{j \in \mathcal{J}_{\text{ank } x}} (q_j - q_j^0)^2$ | `-10.0` | Left/right ankle roll joints |
+| `stumble` | $\mathbb{I}(\exists f : \|F_{xy}^f\| > 5 \|F_z^f\| \land \|F_{xy}^f\| > 1)$ | `-10.0` | Horizontal impact vs. normal force |
+
+**Foothold Placement Parameters (`FootholdPlacementReward`)**:
+- Forward gating: `local_x >= 0.5 * max(v_x_cmd, 0)` (`forward_gate_time_s = 0.5 s`).
+- Candidate windows: `7 × 3` grid cells (`24 cm × 10 cm` span at `4 cm` stride), `min_points_per_window = 4`.
+- Acceptance thresholds (Eq. 20): roughness `r_th = 0.015 m`, horizontality `eta_th = 0.95`, non-recessed `h_min = z_foot_liftoff - 0.45 m`.
+- Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.05 m`.
+
+---
+
+## 8. Terrains & Curriculums
+
+### Training Terrain Grid (`make_cref_train_terrain_cfg`)
+- Curriculum grid: **10 difficulty rows × 4 terrain columns**, sub-terrain patch size `14.0 m × 4.0 m`, outer border `2.0 m`, `max_init_terrain_level = 5`.
+- Robot spawns at `(1.2, 2.0, 0.0)` facing `+X`.
+
+| Terrain Type | Proportion | Parameter Range (Difficulty `0.0 -> 1.0`) | Geometry Details |
+| :--- | :---: | :--- | :--- |
+| `flat` (`CReFFlatTerrainCfg`) | `0.15` | Flat `z = 0.0` | `14 m` flat runway |
+| `stairs` (`CReFStairsTerrainCfg`) | `0.35` | `riser ∈ [0.04, 0.20] m`, `tread = 0.30 m` | 8 ascending steps + `1.5 m` top landing + 8 descending steps |
+| `gap` (`CReFGapTerrainCfg`) | `0.25` | `width ∈ [0.10, 0.75] m` | 2 sequential gaps with recessed pit floor at `z = -1.5 m` |
+| `platform` (`CReFPlatformTerrainCfg`) | `0.25` | `height ∈ [0.05, 0.40] m` | 2 sequential `2.0 m` raised platforms |
+
+### Evaluation Terrain Suite (`make_cref_eval_terrain_cfg`, Table II)
+- `stairs`: Easy `10/30 cm`, Medium `15/30 cm`, Hard `20/30 cm`, OOD `23/30 cm`.
+- `gap`: Easy `30 cm`, Medium `50 cm`, Hard `75 cm`, OOD `80 cm`.
+- `platform`: Easy `20 cm`, Medium `30 cm`, Hard `40 cm`, OOD `43 cm`.
+
+### Curriculum (`terrain_levels`)
+- Uses `mjlab.tasks.velocity.mdp.terrain_levels_vel(command_name="twist")`:
+  - Promotes (`+1` difficulty row) when walked distance exceeds `min(0.8 * commanded_distance, 7.0 m)` (with `commanded_distance >= 1.0 m`).
+  - Demotes (`-1` row) when walked distance is `< 0.5 * commanded_distance`.
+
+---
+
+## 9. Domain Randomization & Events
+
+| Event Name | Mode | Function | Parameters |
+| :--- | :--- | :--- | :--- |
+| `reset_base` | `reset` | `reset_root_state_uniform` | `x, y ∈ [-0.2, 0.2] m`, `z ∈ [0.0, 0.02] m`, `yaw ∈ [-0.3, 0.3] rad` |
+| `reset_robot_joints` | `reset` | `reset_joints_by_offset` | `position_range = (-0.05, 0.05) rad`, `velocity_range = (0.0, 0.0)` |
+| `push_robot` | `interval` (`5.0–10.0 s`) | `push_by_setting_velocity` | `v_x, v_y ∈ [-0.4, 0.4] m/s`, `v_z ∈ [-0.2, 0.2] m/s`, `roll, pitch ∈ [-0.3, 0.3] rad/s`, `yaw ∈ [-0.4, 0.4] rad/s` |
+| `foot_friction` | `startup` | `dr.geom_friction` | `r"^(left\|right)_foot_collision_\d+$"`, `operation="abs"`, `ranges=(0.4, 1.2)`, `shared_random=True` |
+| `base_inertia` | `startup` | `dr.pseudo_inertia` | `torso_link`: `alpha_range=(-0.08, 0.08)` (mass/inertia scale $e^{2\alpha} \in [0.852, 1.174]$), COM shifts `t1, t2 ∈ [-0.025, 0.025] m`, `t3 ∈ [-0.03, 0.03] m` |
+
+*(Plus proprioceptive uniform observation noise in Section 5; zero synthetic depth corruption per Section II.D of the paper.)*
+
+---
+
+## 10. Termination Conditions
+
+| Term Name | Condition | `time_out` (Bootstrap Value) |
+| :--- | :--- | :---: |
+| `time_out` | `episode_length_buf >= max_episode_length` (`20.0 s`) | `True` |
+| `bad_orientation` | Tilt angle from world vertical `> 1.2 rad` | `False` |
+| `root_height_below_feet` | `pelvis_z - min(left_ankle_z, right_ankle_z) < 0.35 m` | `False` |
+| `out_of_terrain_bounds` | Robot exits generated terrain grid footprint (`margin = 0.3 m`) | `True` |
+
+---
+
+## 11. Play Overrides & RL / PPO Hyperparameters
+
+### Play / Evaluation Overrides (`play=True`)
+- `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`.
+- Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`.
+- Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 4`.
+
+### CReF Actor, Critic & `CReFPPO` (`src/cref_mjlab/rl/config.py`)
+- **Actor (`CReFActorModel`)**:
+  - Depth tokenizer $\mathcal{T}_\theta$: CNN `1→32 (k=5,s=2) → 64 (k=3,s=2) → 64 (k=3,s=2)` (ELU) + learned 2D pos embedding $\to 48 \times 64$ tokens.
+  - Depth compressor $\mathcal{C}_\psi$: CNN `1→16→32→64` + `AdaptiveAvgPool2d(2,2)` + `Linear(256, 32)`.
+  - Velocity estimator: `LSTM(54+32=86, 128) → Linear(128, 3)`, detached before $\mathcal{P}_\phi$, supervised by `vel_estimator_loss_coef = 1.0`.
+  - Proprio tokenizer $\mathcal{P}_\phi$: MLP `57 → 128 → 64` (ELU).
+  - **Cross-Modal Attention**: Single-projection 4-head `nn.MultiheadAttention(embed_dim=64, num_heads=4, bias=False)` with `q = LN(e_p)` and `k = v = LN(z_d)` $\to x_t \in \mathbb{R}^{128}$ (matching Eq. 9–11 without duplicate Q/K/V linear layers).
+  - **Contact & Foothold Detection**: Uses `foot_vertical_contact_mask` (`|F_z^f| > threshold`) for MuJoCo `netforce` primary→secondary sign, and `ElevatedGridPatternCfg` vertical ray origins (`+1.2 m` on `foot_pointcloud`, `+1.0 m` on `terrain_scan`) so elevated treads/platforms are always struck from above.
+  - **Evaluation Utilities (`cref_mjlab.rl.eval_utils`)**: Configures fixed forward commands in `env_cfg.commands["twist"]` prior to env construction, tracks pre-reset traversal displacement before `vec_env.step()` auto-resets, and exports evaluation helpers cleanly for standalone scripts in `scripts/`.
+  - GRF: `LayerNorm(128) → Linear(128, 128) → ELU → Linear(128, 256)` $\to c_t, g_t \in \mathbb{R}^{128}$.
+  - Recurrent Fusion: `GRU(128, 256) → Linear(256, 128)` + Highway Gate `Linear(256, 128) + Sigmoid`.
+  - Policy Head: MLP `[256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
+- **Asymmetric Critic (`MLPModel`)**: `[512, 256, 128] → 1` (ELU) on `244`-d `critic` observation.
+- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.01`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.

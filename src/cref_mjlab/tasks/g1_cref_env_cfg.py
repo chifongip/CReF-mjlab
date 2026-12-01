@@ -1,0 +1,408 @@
+"""Environment configurations for Unitree G1 CReF locomotion and ablations."""
+
+from __future__ import annotations
+
+from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.envs import mdp as envs_mdp
+from mjlab.envs.mdp import dr
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
+from mjlab.scene import SceneCfg
+from mjlab.sensor import (
+  ContactMatch,
+  ContactSensorCfg,
+  ObjRef,
+  RayCastSensorCfg,
+)
+from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.utils.noise import UniformNoiseCfg as Unoise
+from mjlab.viewer import ViewerConfig
+
+from cref_mjlab.mdp import (
+  FeetContactReward,
+  FootholdPlacementReward,
+  FootImpactAccReward,
+  G1LowerBodyPdActionCfg,
+  action_smoothness_l2,
+  ang_vel_tracking_exp,
+  ang_vel_xy_l2,
+  ankle_pos_l2,
+  base_height_exp,
+  dof_pos_limits,
+  dof_vel_limits,
+  fcqr_foothold_penalty,
+  feet_air_time_penalty,
+  feet_y_distance_exp,
+  foot_impact_vel_penalty,
+  foot_slip_penalty,
+  hip_pos_l2,
+  lin_vel_tracking_exp,
+  lin_vel_z_l2,
+  lower_body_joint_pos_rel,
+  lower_body_joint_vel,
+  orientation_exp,
+  stumble_penalty,
+)
+from cref_mjlab.mdp.commands import make_cref_command_cfg
+from cref_mjlab.mdp.curriculums import terrain_levels_vel
+from cref_mjlab.mdp.terminations import (
+  bad_orientation,
+  out_of_terrain_bounds,
+  root_height_below_feet_threshold,
+  time_out,
+)
+from cref_mjlab.robots.g1 import G1_MODEL, make_g1_cfg
+from cref_mjlab.sensors import (
+  DepthObservationTerm,
+  ElevatedGridPatternCfg,
+  make_front_depth_camera_cfg,
+)
+from cref_mjlab.terrains import make_cref_train_terrain_cfg
+
+
+def make_g1_cref_env_cfg(
+  play: bool = False,
+  use_fcqr: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Create Unitree G1 CReF depth-conditioned locomotion environment config."""
+  sensors = (
+    make_front_depth_camera_cfg(name="cam_front_depth", width=64, height=48),
+    RayCastSensorCfg(
+      name="terrain_scan",
+      frame=ObjRef(type="body", name="pelvis", entity="robot"),
+      ray_alignment="yaw",
+      pattern=ElevatedGridPatternCfg(
+        size=(1.6, 1.0),
+        resolution=0.1,
+        offset=(0.2, 0.0),
+        z_offset=1.0,
+        direction=(0.0, 0.0, -1.0),
+      ),
+      max_distance=6.0,
+      exclude_parent_body=True,
+      include_geom_groups=(0,),
+      debug_vis=False,
+    ),
+    RayCastSensorCfg(
+      name="foot_pointcloud",
+      frame=(
+        ObjRef(type="site", name="left_foot_center", entity="robot"),
+        ObjRef(type="site", name="right_foot_center", entity="robot"),
+      ),
+      ray_alignment="yaw",
+      pattern=ElevatedGridPatternCfg(
+        size=(1.12, 0.24),
+        resolution=0.04,
+        offset=(0.48, 0.0),
+        z_offset=1.2,
+        direction=(0.0, 0.0, -1.0),
+      ),
+      max_distance=4.0,
+      exclude_parent_body=True,
+      include_geom_groups=(0,),
+      debug_vis=False,
+    ),
+    ContactSensorCfg(
+      name="feet_ground_contact",
+      primary=ContactMatch(
+        mode="subtree",
+        pattern=r"^(left_ankle_roll_link|right_ankle_roll_link)$",
+        entity="robot",
+      ),
+      secondary=ContactMatch(mode="body", pattern="terrain"),
+      fields=("found", "force"),
+      reduce="netforce",
+      num_slots=1,
+      track_air_time=True,
+    ),
+  )
+
+  # Proprioceptive terms (Eq. 2): [omega_t, r_t^grav, u_t^cmd, q_t - q_0, qdot_t, a_{t-1}] = 54-d.
+  proprio_terms = {
+    "base_ang_vel": ObservationTermCfg(
+      func=envs_mdp.base_ang_vel,
+      noise=Unoise(n_min=-0.2, n_max=0.2),
+    ),
+    "projected_gravity": ObservationTermCfg(
+      func=envs_mdp.projected_gravity,
+      noise=Unoise(n_min=-0.05, n_max=0.05),
+    ),
+    "command": ObservationTermCfg(
+      func=envs_mdp.generated_commands,
+      params={"command_name": "twist"},
+    ),
+    "joint_pos": ObservationTermCfg(
+      func=lower_body_joint_pos_rel,
+      noise=Unoise(n_min=-0.01, n_max=0.01),
+    ),
+    "joint_vel": ObservationTermCfg(
+      func=lower_body_joint_vel,
+      noise=Unoise(n_min=-1.5, n_max=1.5),
+    ),
+    "last_action": ObservationTermCfg(func=envs_mdp.last_action),
+  }
+
+  # Noise-free critic observation terms (Eq. 3): [o_t^p, v_t, m_t] = 244-d.
+  critic_terms = {
+    "base_ang_vel": ObservationTermCfg(func=envs_mdp.base_ang_vel),
+    "projected_gravity": ObservationTermCfg(func=envs_mdp.projected_gravity),
+    "command": ObservationTermCfg(
+      func=envs_mdp.generated_commands,
+      params={"command_name": "twist"},
+    ),
+    "joint_pos": ObservationTermCfg(func=lower_body_joint_pos_rel),
+    "joint_vel": ObservationTermCfg(func=lower_body_joint_vel),
+    "last_action": ObservationTermCfg(func=envs_mdp.last_action),
+    "base_lin_vel": ObservationTermCfg(func=envs_mdp.base_lin_vel),
+    "terrain_height_scan": ObservationTermCfg(
+      func=envs_mdp.height_scan,
+      params={"sensor_name": "terrain_scan"},
+      scale=0.2,
+    ),
+  }
+
+  observations = {
+    "proprio": ObservationGroupCfg(
+      terms=proprio_terms,
+      concatenate_terms=True,
+      enable_corruption=True,
+    ),
+    "depth": ObservationGroupCfg(
+      terms={
+        "front_depth": ObservationTermCfg(
+          func=DepthObservationTerm,
+          params={
+            "sensor_name": "cam_front_depth",
+            "update_hz": 20.0,
+            "near_clip": 0.1,
+            "d_max": 3.0,
+          },
+        )
+      },
+      concatenate_terms=True,
+      enable_corruption=False,
+    ),
+    "critic": ObservationGroupCfg(
+      terms=critic_terms,
+      concatenate_terms=True,
+      enable_corruption=False,
+    ),
+    "priv_base_lin_vel": ObservationGroupCfg(
+      terms={"base_lin_vel": ObservationTermCfg(func=envs_mdp.base_lin_vel)},
+      concatenate_terms=True,
+      enable_corruption=False,
+    ),
+  }
+
+  # All 21 Table I reward terms (foothold_placement replaced by FCQR when use_fcqr=True).
+  rewards: dict[str, RewardTermCfg] = {
+    "lin_vel_tracking": RewardTermCfg(
+      func=lin_vel_tracking_exp,
+      weight=2.5,
+      params={"command_name": "twist", "sigma_v": 0.25, "v_s": 0.2},
+    ),
+    "ang_vel_tracking": RewardTermCfg(
+      func=ang_vel_tracking_exp,
+      weight=1.5,
+      params={"command_name": "twist", "sigma_omega": 0.25},
+    ),
+    "orientation": RewardTermCfg(func=orientation_exp, weight=1.0),
+    "feet_contact": RewardTermCfg(
+      func=FeetContactReward,
+      weight=1.5,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+        "u_s": 0.1,
+        "window_s": 0.2,
+      },
+    ),
+    "feet_y_distance": RewardTermCfg(func=feet_y_distance_exp, weight=0.1),
+    "base_height": RewardTermCfg(
+      func=base_height_exp,
+      weight=0.8,
+      params={"sensor_name": "feet_ground_contact"},
+    ),
+    "lin_vel_z": RewardTermCfg(func=lin_vel_z_l2, weight=-1.0),
+    "ang_vel_xy": RewardTermCfg(func=ang_vel_xy_l2, weight=-0.05),
+    "joint_vel": RewardTermCfg(
+      func=envs_mdp.joint_vel_l2,
+      weight=-1e-3,
+      params={
+        "asset_cfg": SceneEntityCfg("robot", joint_names=tuple(G1_MODEL["lower_body_joint_names"]))
+      },
+    ),
+    "action_rate": RewardTermCfg(func=envs_mdp.action_rate_l2, weight=-0.01),
+    "action_smoothness": RewardTermCfg(func=action_smoothness_l2, weight=-0.01),
+    "feet_air_time": RewardTermCfg(
+      func=feet_air_time_penalty,
+      weight=-2.5,
+      params={"sensor_name": "feet_ground_contact", "threshold_s": 0.5},
+    ),
+    "foot_slip": RewardTermCfg(
+      func=foot_slip_penalty,
+      weight=-0.2,
+      params={"sensor_name": "feet_ground_contact", "force_threshold": 5.0},
+    ),
+    "foot_impact_acc": RewardTermCfg(
+      func=FootImpactAccReward,
+      weight=-0.5,
+      params={"sensor_name": "feet_ground_contact", "a_0": 25.0},
+    ),
+    "foot_impact_vel": RewardTermCfg(
+      func=foot_impact_vel_penalty,
+      weight=-1.5,
+      params={"sensor_name": "feet_ground_contact", "v_0": 0.5},
+    ),
+    "dof_pos_limits": RewardTermCfg(func=dof_pos_limits, weight=-10.0),
+    "dof_vel_limits": RewardTermCfg(func=dof_vel_limits, weight=-0.6),
+    "hip_pos": RewardTermCfg(func=hip_pos_l2, weight=-7.0),
+    "ankle_pos": RewardTermCfg(func=ankle_pos_l2, weight=-10.0),
+    "stumble": RewardTermCfg(
+      func=stumble_penalty,
+      weight=-10.0,
+      params={"sensor_name": "feet_ground_contact"},
+    ),
+  }
+  if use_fcqr:
+    rewards["foothold_fcqr"] = RewardTermCfg(
+      func=fcqr_foothold_penalty,
+      weight=-2.0,
+      params={
+        "ray_sensor_name": "foot_pointcloud",
+        "contact_sensor_name": "feet_ground_contact",
+      },
+    )
+  else:
+    rewards["foothold_placement"] = RewardTermCfg(
+      func=FootholdPlacementReward,
+      weight=2.0,
+      params={
+        "ray_sensor_name": "foot_pointcloud",
+        "contact_sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+      },
+    )
+
+  events = {
+    "reset_base": EventTermCfg(
+      func=envs_mdp.reset_root_state_uniform,
+      mode="reset",
+      params={
+        "pose_range": {"x": (-0.2, 0.2), "y": (-0.2, 0.2), "z": (0.0, 0.02), "yaw": (-0.3, 0.3)},
+        "velocity_range": {},
+      },
+    ),
+    "reset_robot_joints": EventTermCfg(
+      func=envs_mdp.reset_joints_by_offset,
+      mode="reset",
+      params={
+        "position_range": (-0.05, 0.05),
+        "velocity_range": (0.0, 0.0),
+        "asset_cfg": SceneEntityCfg("robot", joint_names=(".*",)),
+      },
+    ),
+    "push_robot": EventTermCfg(
+      func=envs_mdp.push_by_setting_velocity,
+      mode="interval",
+      interval_range_s=(5.0, 10.0),
+      params={
+        "velocity_range": {
+          "x": (-0.4, 0.4),
+          "y": (-0.4, 0.4),
+          "z": (-0.2, 0.2),
+          "roll": (-0.3, 0.3),
+          "pitch": (-0.3, 0.3),
+          "yaw": (-0.4, 0.4),
+        },
+      },
+    ),
+    "foot_friction": EventTermCfg(
+      mode="startup",
+      func=dr.geom_friction,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          "robot", geom_names=(r"^(left|right)_foot_collision_\d+$",)
+        ),
+        "operation": "abs",
+        "ranges": (0.4, 1.2),
+        "shared_random": True,
+      },
+    ),
+    "base_inertia": EventTermCfg(
+      mode="startup",
+      func=dr.pseudo_inertia,
+      params={
+        "asset_cfg": SceneEntityCfg("robot", body_names=("torso_link",)),
+        "alpha_range": (-0.08, 0.08),
+        "t1_range": (-0.025, 0.025),
+        "t2_range": (-0.025, 0.025),
+        "t3_range": (-0.03, 0.03),
+      },
+    ),
+  }
+
+  terminations = {
+    "time_out": TerminationTermCfg(func=time_out, time_out=True),
+    "bad_orientation": TerminationTermCfg(
+      func=bad_orientation, params={"limit_angle": 1.2}
+    ),
+    "root_height_below_feet": TerminationTermCfg(
+      func=root_height_below_feet_threshold, params={"min_rel_height": 0.35}
+    ),
+    "out_of_terrain_bounds": TerminationTermCfg(
+      func=out_of_terrain_bounds, time_out=True
+    ),
+  }
+
+  curriculum = {
+    "terrain_levels": CurriculumTermCfg(
+      func=terrain_levels_vel,
+      params={"command_name": "twist"},
+    ),
+  }
+
+  cfg = ManagerBasedRlEnvCfg(
+    decimation=int(G1_MODEL["control_decimation"]),
+    episode_length_s=20.0,
+    scene=SceneCfg(
+      num_envs=4096,
+      env_spacing=2.5,
+      entities={"robot": make_g1_cfg()},
+      terrain=make_cref_train_terrain_cfg(),
+      sensors=sensors,
+    ),
+    observations=observations,
+    actions={"lower_body_pos": G1LowerBodyPdActionCfg(entity_name="robot")},
+    commands={"twist": make_cref_command_cfg()},
+    events=events,
+    rewards=rewards,
+    terminations=terminations,
+    curriculum=curriculum,
+    sim=SimulationCfg(
+      nconmax=256,
+      contact_sensor_maxmatch=500,
+      mujoco=MujocoCfg(
+        timestep=float(G1_MODEL["physics_dt_s"]),
+        ccd_iterations=500,
+      ),
+    ),
+    viewer=ViewerConfig(body_name="torso_link"),
+  )
+
+  if play:
+    cfg.episode_length_s = int(1e9)
+    cfg.observations["proprio"].enable_corruption = False
+    cfg.events.pop("push_robot", None)
+    cfg.terminations.pop("out_of_terrain_bounds", None)
+    cfg.curriculum = {}
+    if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
+      cfg.scene.terrain.terrain_generator.curriculum = False
+      cfg.scene.terrain.terrain_generator.num_rows = 4
+      cfg.scene.terrain.terrain_generator.num_cols = 4
+
+  return cfg

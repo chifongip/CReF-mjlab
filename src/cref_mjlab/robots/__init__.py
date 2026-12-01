@@ -1,0 +1,35 @@
+"""Unitree G1 robot configuration and MuJoCo spec builders."""
+
+from cref_mjlab.robots.g1 import (
+  ALL_JOINT_NAMES,
+  ANKLE_X_JOINT_NAMES,
+  CAM_FRONT_DEPTH_FOVY,
+  CAM_FRONT_DEPTH_POS,
+  CAM_FRONT_DEPTH_QUAT,
+  FOOT_CENTER_OFFSET,
+  G1_MODEL,
+  HIP_XZ_JOINT_NAMES,
+  LOWER_BODY_JOINT_NAMES,
+  TARGET_BASE_HEIGHT,
+  TARGET_FEET_Y_DISTANCE,
+  UPPER_BODY_JOINT_NAMES,
+  build_g1_spec,
+  make_g1_cfg,
+)
+
+__all__ = [
+  "ALL_JOINT_NAMES",
+  "ANKLE_X_JOINT_NAMES",
+  "CAM_FRONT_DEPTH_FOVY",
+  "CAM_FRONT_DEPTH_POS",
+  "CAM_FRONT_DEPTH_QUAT",
+  "FOOT_CENTER_OFFSET",
+  "G1_MODEL",
+  "HIP_XZ_JOINT_NAMES",
+  "LOWER_BODY_JOINT_NAMES",
+  "TARGET_BASE_HEIGHT",
+  "TARGET_FEET_Y_DISTANCE",
+  "UPPER_BODY_JOINT_NAMES",
+  "build_g1_spec",
+  "make_g1_cfg",
+]

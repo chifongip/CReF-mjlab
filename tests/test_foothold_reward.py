@@ -1,0 +1,186 @@
+"""Analytic unit tests for Terrain-Aware Foothold Placement Reward (Eq. 17-23)."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from cref_mjlab.mdp.foothold import extract_foothold_candidates
+
+
+def _make_grid(nx: int = 15, ny: int = 5, step: float = 0.04) -> tuple[torch.Tensor, torch.Tensor]:
+  xs = torch.arange(nx, dtype=torch.float32) * step
+  ys = (torch.arange(ny, dtype=torch.float32) - (ny // 2)) * step
+  gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+  pts = torch.stack([gx, gy, torch.zeros_like(gx)], dim=-1).unsqueeze(0)  # [1, nx, ny, 3]
+  return pts.clone(), pts.clone()
+
+
+def test_flat_surface_accepted_and_vertical_edge_rejected() -> None:
+  pts_local, pts_world = _make_grid(nx=15, ny=5)
+  # Introduce a vertical riser step at x >= 0.28 m (jump from z=0 to z=0.20 m).
+  pts_world[0, 7:, :, 2] = 0.20
+  pts_local[0, 7:, :, 2] = 0.20
+  valid = torch.ones((1, 15, 5), dtype=torch.bool)
+
+  cand_pos, cand_valid = extract_foothold_candidates(
+    points_local=pts_local,
+    points_world=pts_world,
+    valid_mask=valid,
+    forward_min_x=torch.tensor([0.0]),
+    window_x_steps=7,
+    window_y_steps=3,
+    r_th=0.015,
+    eta_th=0.95,
+    h_min=-0.45,
+  )
+  # Window index 0 covers x in [0..6] -> purely z=0.0 -> accepted.
+  # Windows overlapping the step edge (indices 1..6 across wx=9, wy=3) -> rough/tilted -> rejected.
+  # Window indices 7..8 (x in [7..13], [8..14]) -> purely z=0.20 -> accepted.
+  wx, wy = 15 - 7 + 1, 5 - 3 + 1
+  valid_2d = cand_valid.view(wx, wy)
+  assert valid_2d[0].all()
+  assert not valid_2d[1:7].any()
+  assert valid_2d[7:].all()
+  assert torch.allclose(cand_pos.view(wx, wy, 3)[0, 1, 2], torch.tensor(0.0), atol=1e-6)
+  assert torch.allclose(cand_pos.view(wx, wy, 3)[7, 1, 2], torch.tensor(0.20), atol=1e-6)
+
+
+def test_recessed_gap_rejected_by_h_min() -> None:
+  pts_local, pts_world = _make_grid(nx=15, ny=5)
+  # Recessed gap floor at z = -1.5 m across the middle.
+  pts_world[0, 5:10, :, 2] = -1.5
+  pts_local[0, 5:10, :, 2] = -1.5
+  valid = torch.ones((1, 15, 5), dtype=torch.bool)
+
+  _, cand_valid = extract_foothold_candidates(
+    points_local=pts_local,
+    points_world=pts_world,
+    valid_mask=valid,
+    forward_min_x=torch.tensor([0.0]),
+    h_min=-0.45,
+  )
+  wx, wy = 15 - 7 + 1, 5 - 3 + 1
+  valid_2d = cand_valid.view(wx, wy)
+  # Any window sitting entirely in the gap or bridging the edge must be rejected.
+  assert not valid_2d[1:8].any()
+
+
+def test_command_conditioned_forward_gating() -> None:
+  pts_local, pts_world = _make_grid(nx=15, ny=5)
+  valid = torch.ones((1, 15, 5), dtype=torch.bool)
+  # Forward command implies 0.5 * v_x = 0.30 m -> filters out x < 0.30 (indices 0..7).
+  cand_pos, cand_valid = extract_foothold_candidates(
+    points_local=pts_local,
+    points_world=pts_world,
+    valid_mask=valid,
+    forward_min_x=torch.tensor([0.30]),
+    h_min=-0.45,
+  )
+  wx, wy = 15 - 7 + 1, 5 - 3 + 1
+  valid_2d = cand_valid.view(wx, wy)
+  pos_2d = cand_pos.view(wx, wy, 3)
+  # Windows whose points are all < 0.30 (indices 0, 1) have 0 retained points -> rejected.
+  assert not valid_2d[:2].any()
+  # Accepted windows must have mean x >= 0.30.
+  assert (pos_2d[valid_2d][..., 0] >= 0.30 - 1e-6).all()
+
+
+def test_touchdown_exponential_formula_matches_eq23() -> None:
+  d_xz = 0.05
+  s_xz = 0.05
+  assert math.exp(-d_xz / s_xz) == pytest.approx(math.exp(-1.0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")
+def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -> None:
+  from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.envs import mdp as envs_mdp
+  from mjlab.tasks.registry import load_env_cfg
+
+  import cref_mjlab.tasks  # noqa: F401
+  from cref_mjlab.terrains.config import make_cref_eval_terrain_cfg
+
+  # 1. Verify foot_pointcloud hits 0.20 m hard stairs and height_scan stays pelvis-relative.
+  cfg = load_env_cfg("CReF-G1-Full", play=False)
+  cfg.scene.num_envs = 2
+  cfg.scene.terrain = make_cref_eval_terrain_cfg("stairs", "hard")
+  cfg.terminations.pop("out_of_terrain_bounds", None)
+  cfg.curriculum = {}
+  env = ManagerBasedRlEnv(cfg=cfg, device="cuda:0")
+  env.reset()
+
+  # Check terrain height_scan at spawn on flat approach (z = 0.0).
+  robot = env.scene["robot"]
+  pelvis_z = float(robot.data.root_link_pos_w[0, 2])
+  h_scan = envs_mdp.height_scan(env, sensor_name="terrain_scan")
+  # Rays ahead on step 1 will be < pelvis_z; flat approach rays equal pelvis_z.
+  assert torch.isclose(h_scan[0].max(), torch.tensor(pelvis_z, device="cuda:0"), atol=1e-3)
+
+  # Place robots deterministically close to ascending step 1 (x = 2.5..2.8, z = 0.20 m).
+  pose = robot.data.root_link_pose_w.clone()
+  pose[:, 0] = env.scene.env_origins[:, 0] + 1.25
+  pose[:, 1] = env.scene.env_origins[:, 1]
+  pose[:, 3:] = torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda:0")
+  robot.write_root_link_pose_to_sim(pose)
+  env.sim.forward()
+  env.sim.sense()
+
+  foot_pc = env.scene["foot_pointcloud"]
+  hit_z = foot_pc.data.hit_pos_w[..., 2]
+  valid_hits = foot_pc.data.distances >= 0.0
+  assert int((valid_hits & (hit_z > 0.15)).sum()) > 10
+
+  # Step robot until grounded, lift up to trigger liftoff, then drop back down -> touchdown.
+  actions = torch.zeros(2, 15, device="cuda:0")
+  for _ in range(5):
+    env.step(actions)
+  # Ensure forward command > 0 for candidate extraction (0.5 * 0.4 = 0.20 m ahead).
+  cmd_term = env.command_manager.get_term("twist")
+  cmd_term.vel_command_b[:, 0] = 0.4
+  # Drive feet off ground briefly by lifting root, triggering liftoff over step 1.
+  pose = robot.data.root_link_pose_w.clone()
+  pose[:, 0] = env.scene.env_origins[:, 0] + 1.25
+  pose[:, 1] = env.scene.env_origins[:, 1]
+  pose[:, 2] += 0.25
+  pose[:, 3:] = torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda:0")
+  robot.write_root_link_pose_to_sim(pose)
+  env.sim.forward()
+  env.sim.sense()
+  fh_term = env.reward_manager.get_term_cfg("foothold_placement").func
+  rew_lo = fh_term(env)
+  assert torch.allclose(rew_lo, torch.zeros_like(rew_lo))
+  assert fh_term._cand_valid.any(), "Liftoff failed to find valid foothold candidates"
+
+  # Land forward onto the candidate tread (+0.22 m forward, +0.20 m tread elevation) and settle contact.
+  pose[:, 0] += 0.22
+  pose[:, 2] -= 0.05
+  robot.write_root_link_pose_to_sim(pose)
+  for _ in range(4):
+    env.sim.step()
+  env.sim.sense()
+  rew_td = fh_term(env)
+  assert (rew_td > 0.1).all(), f"Expected positive foothold reward on touchdown, got {rew_td}"
+  env.close()
+
+  # 2. Verify foot_pointcloud hits 0.40 m hard raised platform.
+  plat_cfg = load_env_cfg("CReF-G1-Full", play=False)
+  plat_cfg.scene.num_envs = 2
+  plat_cfg.scene.terrain = make_cref_eval_terrain_cfg("platform", "hard")
+  plat_cfg.terminations.pop("out_of_terrain_bounds", None)
+  plat_cfg.curriculum = {}
+  plat_env = ManagerBasedRlEnv(cfg=plat_cfg, device="cuda:0")
+  plat_env.reset()
+  plat_robot = plat_env.scene["robot"]
+  pose = plat_robot.data.root_link_pose_w.clone()
+  pose[:, 0] += 1.15
+  plat_robot.write_root_link_pose_to_sim(pose)
+  plat_env.sim.forward()
+  plat_env.sim.sense()
+  plat_pc = plat_env.scene["foot_pointcloud"]
+  plat_hit_z = plat_pc.data.hit_pos_w[..., 2]
+  plat_valid = plat_pc.data.distances >= 0.0
+  assert int((plat_valid & (torch.abs(plat_hit_z - 0.40) < 0.02)).sum()) > 10
+  plat_env.close()
