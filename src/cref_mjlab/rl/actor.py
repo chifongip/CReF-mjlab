@@ -257,24 +257,50 @@ class CReFActorModel(MLPModel):
       raise ValueError("Hidden states must be passed to CReFActorModel during PPO update.")
     h_gru_0, h_est_0, c_est_0 = hidden_state
     t_steps, n_traj = proprio.shape[0], proprio.shape[1]
+    total_steps = t_steps * n_traj
+    flat_mask = masks.reshape(-1)
+    proprio_flat = proprio.reshape(total_steps, -1)
+    depth_flat = depth.reshape(total_steps, *self.depth_shape)
 
-    proprio_flat = self.obs_normalizer(proprio.reshape(t_steps * n_traj, -1))
-    depth_flat = depth.reshape(t_steps * n_traj, *self.depth_shape)
-    depth_feat_flat = self.depth_compressor(depth_flat)
+    if bool(flat_mask.all()):
+      proprio_norm = self.obs_normalizer(proprio_flat)
+      depth_feat = self.depth_compressor(depth_flat)
+      v_hat_seq = self.velocity_estimator.forward_sequence(
+        proprio_norm.view(t_steps, n_traj, -1),
+        depth_feat.view(t_steps, n_traj, -1),
+        (h_est_0, c_est_0),
+      )  # [T, N_traj, 3]
+      f_seq = self._fuse_multimodal(
+        proprio_norm, depth_flat, v_hat_seq.reshape(total_steps, 3)
+      ).view(t_steps, n_traj, -1)
+    else:
+      # Encode only valid (unpadded) frames to avoid redundant CNN/attention activations.
+      valid_idx = torch.nonzero(flat_mask, as_tuple=True)[0]
+      proprio_valid = self.obs_normalizer(proprio_flat[valid_idx])
+      depth_valid = depth_flat[valid_idx]
+      depth_feat_valid = self.depth_compressor(depth_valid)
 
-    v_hat_seq = self.velocity_estimator.forward_sequence(
-      proprio_flat.view(t_steps, n_traj, -1),
-      depth_feat_flat.view(t_steps, n_traj, -1),
-      (h_est_0, c_est_0),
-    )  # [T, N_traj, 3]
+      proprio_padded = proprio_valid.new_zeros((total_steps, proprio_valid.shape[-1]))
+      proprio_padded[valid_idx] = proprio_valid
+      depth_feat_padded = depth_feat_valid.new_zeros(
+        (total_steps, depth_feat_valid.shape[-1])
+      )
+      depth_feat_padded[valid_idx] = depth_feat_valid
+
+      v_hat_seq = self.velocity_estimator.forward_sequence(
+        proprio_padded.view(t_steps, n_traj, -1),
+        depth_feat_padded.view(t_steps, n_traj, -1),
+        (h_est_0, c_est_0),
+      )  # [T, N_traj, 3]
+
+      v_hat_valid = v_hat_seq.reshape(total_steps, 3)[valid_idx]
+      f_valid = self._fuse_multimodal(proprio_valid, depth_valid, v_hat_valid)
+      f_padded = f_valid.new_zeros((total_steps, f_valid.shape[-1]))
+      f_padded[valid_idx] = f_valid
+      f_seq = f_padded.view(t_steps, n_traj, -1)
+
     self.last_vel_pred = unpad_trajectories(v_hat_seq, masks)
-
-    f_flat = self._fuse_multimodal(
-      proprio_flat, depth_flat, v_hat_seq.reshape(t_steps * n_traj, 3)
-    )
-    y_seq, beta_seq = self.recurrent_fusion.forward_sequence(
-      f_flat.view(t_steps, n_traj, -1), h_gru_0
-    )
+    y_seq, beta_seq = self.recurrent_fusion.forward_sequence(f_seq, h_gru_0)
     self.last_highway_gate = unpad_trajectories(beta_seq, masks)
     return unpad_trajectories(y_seq, masks)
 

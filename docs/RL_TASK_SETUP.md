@@ -35,9 +35,10 @@ Primary configuration sources:
 | Episode length (`episode_length_s`) | `20.0 s` | `1000` control steps per episode |
 | Default `num_envs` | `4096` | Training default (overridable via `--env.scene.num-envs`) |
 | `env_spacing` | `2.5 m` | Used for plane terrains; generator uses grid origins |
-| `nconmax` | `256` | MuJoCo-Warp max contacts per world |
-| `contact_sensor_maxmatch` | `500` | MuJoCo-Warp contact match buffer |
-| `ccd_iterations` | `500` | MuJoCo convex collision iterations |
+| `nconmax` | `256` | MuJoCo-Warp max contacts per world (handles template `mj_forward` overlap) |
+| `nccdmax` | `16` | MuJoCo-Warp max convex collision contacts per world |
+| `contact_sensor_maxmatch` | `64` | MuJoCo-Warp contact match buffer |
+| `ccd_iterations` | `50` | MuJoCo convex collision iterations |
 | `scale_rewards_by_dt` | `True` | Standard MJLab reward integration (`r * step_dt`) |
 
 ---
@@ -201,8 +202,8 @@ All **21 terms** from Table I of the paper, with G1-native geometry targets (`TA
 
 ### CReF Actor, Critic & `CReFPPO` (`src/cref_mjlab/rl/config.py`)
 - **Actor (`CReFActorModel`)**:
-  - Depth tokenizer $\mathcal{T}_\theta$: CNN `1→32 (k=5,s=2) → 64 (k=3,s=2) → 64 (k=3,s=2)` (ELU) + learned 2D pos embedding $\to 48 \times 64$ tokens.
-  - Depth compressor $\mathcal{C}_\psi$: CNN `1→16→32→64` + `AdaptiveAvgPool2d(2,2)` + `Linear(256, 32)`.
+  - Depth tokenizer $\mathcal{T}_\theta$: CNN `1→32 (k=5,s=2) → 64 (k=3,s=2) → 64 (k=3,s=2)` (ELU) + learned 2D pos embedding $\to 48 \times 64$ tokens (evaluated only on valid unpadded trajectory steps during PPO updates).
+  - Depth compressor $\mathcal{C}_\psi$: CNN `1→16→32→64` (ELU) + `AdaptiveAvgPool2d(2,2)` + `Linear(256, 32)`.
   - Velocity estimator: `LSTM(54+32=86, 128) → Linear(128, 3)`, detached before $\mathcal{P}_\phi$, supervised by `vel_estimator_loss_coef = 1.0`.
   - Proprio tokenizer $\mathcal{P}_\phi$: MLP `57 → 128 → 64` (ELU).
   - **Cross-Modal Attention**: Single-projection 4-head `nn.MultiheadAttention(embed_dim=64, num_heads=4, bias=False)` with `q = LN(e_p)` and `k = v = LN(z_d)` $\to x_t \in \mathbb{R}^{128}$ (matching Eq. 9–11 without duplicate Q/K/V linear layers).
@@ -212,4 +213,4 @@ All **21 terms** from Table I of the paper, with G1-native geometry targets (`TA
   - Recurrent Fusion: `GRU(128, 256) → Linear(256, 128)` + Highway Gate `Linear(256, 128) + Sigmoid`.
   - Policy Head: MLP `[256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
 - **Asymmetric Critic (`MLPModel`)**: `[512, 256, 128] → 1` (ELU) on `244`-d `critic` observation.
-- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.01`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.
+- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, pure FP32 (`use_mixed_precision = False`), `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.01`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.

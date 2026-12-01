@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 
+import mjlab  # noqa: F401
 import torch
 
 from cref_mjlab.rl.eval_utils import make_eval_env_and_actor
