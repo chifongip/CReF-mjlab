@@ -35,8 +35,8 @@ Primary configuration sources:
 | Episode length (`episode_length_s`) | `20.0 s` | `1000` control steps per episode |
 | Default `num_envs` | `4096` | Training default (overridable via `--env.scene.num-envs`) |
 | `env_spacing` | `2.5 m` | Used for plane terrains; generator uses grid origins |
-| `nconmax` | `256` | MuJoCo-Warp max contacts per world (handles template `mj_forward` overlap) |
-| `nccdmax` | `16` | MuJoCo-Warp max convex collision contacts per world |
+| `nconmax` | `64` | MuJoCo-Warp max contacts per world (calibrated capsule collision model) |
+| `nccdmax` | `4` | MuJoCo-Warp max convex collision contacts per world |
 | `contact_sensor_maxmatch` | `64` | MuJoCo-Warp contact match buffer |
 | `ccd_iterations` | `50` | MuJoCo convex collision iterations |
 | `scale_rewards_by_dt` | `True` | Standard MJLab reward integration (`r * step_dt`) |
@@ -71,7 +71,7 @@ Primary configuration sources:
 
 | Sensor Name | Type | Attachment / Frame | Configuration |
 | :--- | :--- | :--- | :--- |
-| `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.701336, 0.092259, -0.092333, -0.700778)` | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0,)` (terrain + robot collision self-occlusion) |
+| `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.701336, 0.092259, -0.092333, -0.700778)` | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0, 3)` (terrain group `0` + calibrated analytic robot capsule/sphere self-occlusion in group `3`, matching Section II.D) |
 | `terrain_scan` | `RayCastSensorCfg` | `robot/pelvis`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.6, 1.0), resolution=0.1, offset=(0.2, 0.0), z_offset=1.0)` (`17 × 11 = 187` rays), `max_distance=6.0`, terrain only (`group 0`) |
 | `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.035, 0, -0.03)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`) |
 | `feet_ground_contact` | `ContactSensorCfg` | `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain` | `fields=("found", "force")`, `reduce="netforce"` (world frame, vertical ground load via `|F_z|`), `num_slots=1`, `track_air_time=True` |
@@ -213,4 +213,4 @@ All **21 terms** from Table I of the paper, with G1-native geometry targets (`TA
   - Recurrent Fusion: `GRU(128, 256) → Linear(256, 128)` + Highway Gate `Linear(256, 128) + Sigmoid`.
   - Policy Head: MLP `[256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
 - **Asymmetric Critic (`MLPModel`)**: `[512, 256, 128] → 1` (ELU) on `244`-d `critic` observation.
-- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, pure FP32 (`use_mixed_precision = False`), `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.01`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.
+- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, BF16 mixed precision (`use_mixed_precision = True` for the actor visual/multimodal/recurrent backbone, with `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses computed strictly in FP32; overridable via CLI), fused CUDA Adam, exact temporal depth/KV frame deduplication, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.01`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.

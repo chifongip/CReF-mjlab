@@ -142,6 +142,37 @@ def _collapse_fixed_leaf_links(urdf: ET.Element) -> None:
     urdf.remove(joint)
 
 
+# Calibrated primitive collision capsules/spheres (matching g1_29dof_torsobase_popsicle.xml
+# geometry in identical pelvis-base link frames) replacing the 24 high-poly STL collision
+# meshes for fast physics contacts and CReF Section II.D ray-capsule depth self-occlusion.
+_PRIMITIVE_COLLISION_GEOMS: tuple[
+  tuple[
+    str,
+    mujoco.mjtGeom,
+    tuple[float, float, float],
+    tuple[float, float, float, float],
+    tuple[float, float, float],
+  ],
+  ...,
+] = (
+  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.005, 0.0, 0.22), (0.707105, 0.707108, 0.0, 0.0), (0.073, 0.032, 0.0)),
+  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.005, 0.0, 0.13), (0.707105, 0.707108, 0.0, 0.0), (0.070, 0.028, 0.0)),
+  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.005, 0.0, 0.06), (0.707105, 0.707108, 0.0, 0.0), (0.065, 0.020, 0.0)),
+  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.010, 0.0, 0.415), (0.0, 1.0, 0.0, 0.0), (0.068, 0.005, 0.0)),
+  ("pelvis", mujoco.mjtGeom.mjGEOM_SPHERE, (0.0, 0.0, -0.08), (1.0, 0.0, 0.0, 0.0), (0.070, 0.0, 0.0)),
+  ("left_hip_roll_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
+  ("right_hip_roll_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
+  ("left_knee_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
+  ("right_knee_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
+  ("left_shoulder_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.0, 0.0, -0.015), (0.0, 1.0, 0.0, 0.0), (0.035, 0.065, 0.0)),
+  ("right_shoulder_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.0, 0.0, -0.015), (0.0, 1.0, 0.0, 0.0), (0.035, 0.065, 0.0)),
+  ("left_elbow_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.055, 0.0, -0.01), (0.707105, 0.0, -0.707108, 0.0), (0.035, 0.065, 0.0)),
+  ("right_elbow_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.055, 0.0, -0.01), (0.707105, 0.0, -0.707108, 0.0), (0.035, 0.065, 0.0)),
+  ("left_wrist_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.075, 0.0, 0.0), (0.707105, 0.0, -0.707108, 0.0), (0.050, 0.025, 0.0)),
+  ("right_wrist_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.075, 0.0, 0.0), (0.707105, 0.0, -0.707108, 0.0), (0.050, 0.025, 0.0)),
+)
+
+
 def build_g1_spec(*, contact_priority: int = 0) -> mujoco.MjSpec:
   """Build Unitree G1 29-DoF MuJoCo spec from the pinned local URDF."""
   urdf_path = ASSET_ROOT / "robots" / G1_MODEL["urdf_file"]
@@ -162,6 +193,27 @@ def build_g1_spec(*, contact_priority: int = 0) -> mujoco.MjSpec:
   spec = mujoco.MjSpec.from_string(ET.tostring(urdf, encoding="unicode"))
   spec.body("pelvis").add_freejoint(name="floating_base_joint")
 
+  # Replace the 24 high-poly STL collision meshes with calibrated primitive capsules/spheres
+  # while preserving the 8 foot collision spheres and 4 shoulder capsules verbatim.
+  mesh_collision_geoms = [
+    geom
+    for geom in spec.geoms
+    if geom.contype and geom.type == mujoco.mjtGeom.mjGEOM_MESH
+  ]
+  for geom in mesh_collision_geoms:
+    spec.delete(geom)
+
+  for body_name, geom_type, pos, quat, size in _PRIMITIVE_COLLISION_GEOMS:
+    spec.body(body_name).add_geom(
+      type=geom_type,
+      pos=pos,
+      quat=quat,
+      size=size,
+      contype=1,
+      conaffinity=0,
+      group=3,
+    )
+
   # Add foot-center sites and name foot collision geoms for domain randomization.
   for side in ("left", "right"):
     ankle_body = spec.body(f"{side}_ankle_roll_link")
@@ -179,6 +231,9 @@ def build_g1_spec(*, contact_priority: int = 0) -> mujoco.MjSpec:
 
   for geom in spec.geoms:
     if geom.contype:
+      # Place all robot collision geoms in group 3 so group 0 stays strictly terrain-only
+      # for raycasts, while cam_front_depth can include group 3 for capsule self-occlusion.
+      geom.group = 3
       # Ground affinity enables robot-terrain pairs and excludes self-collisions.
       geom.conaffinity = 0
       geom.priority = contact_priority

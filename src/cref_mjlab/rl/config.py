@@ -52,6 +52,7 @@ class CReFPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   value_loss_coef: float = 1.0
   use_clipped_value_loss: bool = True
   clip_param: float = 0.2
+  use_mixed_precision: bool = True
   vel_estimator_loss_coef: float = 1.0
   vel_obs_key: str = "priv_base_lin_vel"
 

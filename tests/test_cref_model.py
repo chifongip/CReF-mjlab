@@ -188,3 +188,170 @@ def test_onnx_export_and_runtime_parity(tmp_path: Path) -> None:
   ort_out = sess.run(None, ort_inputs)
   for pt_t, ort_arr in zip(pt_out, ort_out, strict=True):
     assert np.allclose(pt_t.numpy(), ort_arr, atol=1e-4)
+
+
+@pytest.mark.parametrize("ablation", ["full", "no_cross_attn"])
+def test_temporal_depth_deduplication_forward_and_gradient_parity(ablation: str) -> None:
+  """Verify deduplicated 20Hz-in-50Hz batch forward and backward match naive encoding."""
+  torch.manual_seed(7)
+  actor = _make_actor(ablation=ablation, detach_estimator=True)
+  actor.train()
+
+  t_steps, b_envs = 10, 3
+  proprio_raw = torch.randn(t_steps, b_envs, 54)
+  # Repeat depth frames every 2-3 steps (simulating 20 Hz depth at 50 Hz control).
+  depth_raw = torch.empty(t_steps, b_envs, 1, 48, 64)
+  cur = torch.rand(b_envs, 1, 48, 64) - 0.5
+  for t in range(t_steps):
+    if t in (0, 3, 5, 8):
+      cur = torch.rand(b_envs, 1, 48, 64) - 0.5
+    depth_raw[t] = cur
+
+  dones = torch.zeros(t_steps, b_envs, 1)
+  dones[4, 1, 0] = 1.0
+  dones[6, 2, 0] = 1.0
+  obs_td = TensorDict({"proprio": proprio_raw, "depth": depth_raw}, batch_size=[t_steps, b_envs])
+  td, masks = split_and_pad_trajectories(obs_td, dones)
+  proprio = td["proprio"]
+  depth = td["depth"]
+  n_traj = proprio.shape[1]
+
+  h_gru = torch.randn(1, n_traj, actor.gru_hidden_dim)
+  h_est = torch.randn(1, n_traj, actor.est_hidden_dim)
+  c_est = torch.randn(1, n_traj, actor.est_hidden_dim)
+
+  # 1. Deduplicated path (production get_latent).
+  actor.zero_grad(set_to_none=True)
+  y_dedup = actor.get_latent(td, masks=masks, hidden_state=(h_gru, h_est, c_est))
+  v_dedup = actor.last_vel_pred
+  assert v_dedup is not None
+  loss_dedup = (actor.mlp(y_dedup).pow(2)).mean() + (v_dedup.pow(2)).mean()
+  loss_dedup.backward()
+  grads_dedup = {
+    name: p.grad.detach().clone()
+    for name, p in actor.named_parameters()
+    if p.grad is not None
+  }
+
+  # 2. Naive reference path encoding every valid frame independently without deduplication.
+  actor.zero_grad(set_to_none=True)
+  total = t_steps * n_traj
+  flat_mask = masks.reshape(-1)
+  valid_idx = torch.nonzero(flat_mask, as_tuple=True)[0]
+  p_val = actor.obs_normalizer(proprio.reshape(total, -1)[valid_idx])
+  d_val = depth.reshape(total, *actor.depth_shape)[valid_idx]
+  df_val = actor.depth_compressor(d_val)
+  p_pad = p_val.new_zeros((total, p_val.shape[-1]))
+  p_pad[valid_idx] = p_val
+  df_pad = df_val.new_zeros((total, df_val.shape[-1]))
+  df_pad[valid_idx] = df_val
+  v_seq = actor.velocity_estimator.forward_sequence(
+    p_pad.view(t_steps, n_traj, -1),
+    df_pad.view(t_steps, n_traj, -1),
+    (h_est, c_est),
+  )
+  v_val = v_seq.reshape(total, 3)[valid_idx]
+  f_val = actor._fuse_multimodal(p_val, d_val, v_val)
+  f_pad = f_val.new_zeros((total, f_val.shape[-1]))
+  f_pad[valid_idx] = f_val
+  y_seq, _ = actor.recurrent_fusion.forward_sequence(f_pad.view(t_steps, n_traj, -1), h_gru)
+  from rsl_rl.utils import unpad_trajectories
+
+  y_ref = unpad_trajectories(y_seq, masks)
+  v_ref = unpad_trajectories(v_seq, masks)
+  loss_ref = (actor.mlp(y_ref).pow(2)).mean() + (v_ref.pow(2)).mean()
+  loss_ref.backward()
+
+  assert torch.allclose(y_dedup, y_ref, atol=1e-5)
+  assert torch.allclose(v_dedup, v_ref, atol=1e-5)
+  for name, p in actor.named_parameters():
+    if name in grads_dedup:
+      assert p.grad is not None
+      assert torch.allclose(grads_dedup[name], p.grad, atol=1e-5, rtol=1e-4), (
+        f"Gradient mismatch on {name}: max diff={(grads_dedup[name] - p.grad).abs().max()}"
+      )
+
+
+@pytest.mark.parametrize("ablation", ["full", "no_cross_attn"])
+def test_rollout_depth_cache_parity_and_invalidation(ablation: str) -> None:
+  """Verify inference rollout cache matches uncached stepping across repeats & resets."""
+  torch.manual_seed(11)
+  actor = _make_actor(ablation=ablation)
+  actor.eval()
+
+  b_envs = 5
+  depth_a = torch.rand(b_envs, 1, 48, 64) - 0.5
+  depth_b = depth_a.clone()
+  depth_b[[1, 4]] = torch.rand(2, 1, 48, 64) - 0.5
+
+  h_gru, h_est, c_est = None, None, None
+  actor.reset()
+  with torch.inference_mode():
+    for step_idx, depth_t in enumerate((depth_a, depth_a, depth_b, depth_b)):
+      proprio_t = torch.randn(b_envs, 54)
+      obs_t = TensorDict({"proprio": proprio_t, "depth": depth_t}, batch_size=[b_envs])
+      act_cached = actor(obs_t, stochastic_output=False)
+      vel_cached = actor.last_vel_pred
+      assert vel_cached is not None
+
+      est_state = (h_est, c_est) if h_est is not None and c_est is not None else None
+      y_ref, (h_gru, h_est, c_est), vel_ref, _ = actor._forward_step_stateless(
+        proprio=proprio_t, depth=depth_t, h_gru=h_gru, est_state=est_state
+      )
+      act_ref = actor.distribution.deterministic_output(actor.mlp(y_ref))
+      assert torch.allclose(act_cached, act_ref, atol=1e-5)
+      assert torch.allclose(vel_cached, vel_ref, atol=1e-5)
+
+      if step_idx == 1:
+        dones = torch.tensor([1, 0, 1, 0, 0])
+        actor.reset(dones=dones)
+        mask = ~dones.bool().view(1, -1, 1)
+        h_gru = h_gru * mask
+        h_est = h_est * mask
+        c_est = c_est * mask
+
+  # Invalidate after mutating weights and confirm cache reflects updated weights.
+  with torch.no_grad():
+    actor.depth_tokenizer.pos_embed.add_(0.25)
+  actor.invalidate_rollout_cache()
+  with torch.inference_mode():
+    proprio_t = torch.randn(b_envs, 54)
+    obs_t = TensorDict({"proprio": proprio_t, "depth": depth_b}, batch_size=[b_envs])
+    act_cached = actor(obs_t, stochastic_output=False)
+    y_ref, _, _, _ = actor._forward_step_stateless(
+      proprio=proprio_t, depth=depth_b, h_gru=h_gru, est_state=(h_est, c_est)
+    )
+    act_ref = actor.distribution.deterministic_output(actor.mlp(y_ref))
+    assert torch.allclose(act_cached, act_ref, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BF16 test")
+def test_bf16_mixed_precision_fp32_head_and_finiteness() -> None:
+  """Verify BF16 autocast keeps policy output/distribution in FP32 with finite gradients."""
+  actor = _make_actor("full").to("cuda:0")
+  t_steps, n_traj = 6, 4
+  td = TensorDict(
+    {
+      "proprio": torch.randn(t_steps, n_traj, 54, device="cuda:0"),
+      "depth": torch.rand(t_steps, n_traj, 1, 48, 64, device="cuda:0") - 0.5,
+    },
+    batch_size=[t_steps, n_traj],
+  )
+  masks = torch.ones(t_steps, n_traj, dtype=torch.bool, device="cuda:0")
+  h = (
+    torch.zeros(1, n_traj, actor.gru_hidden_dim, device="cuda:0"),
+    torch.zeros(1, n_traj, actor.est_hidden_dim, device="cuda:0"),
+    torch.zeros(1, n_traj, actor.est_hidden_dim, device="cuda:0"),
+  )
+  with torch.amp.autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
+    act = actor(td, masks=masks, hidden_state=h, stochastic_output=True)
+  assert act.dtype == torch.float32
+  assert all(p.dtype == torch.float32 for p in actor.output_distribution_params)
+  logp = actor.get_output_log_prob(act.detach())
+  assert logp.dtype == torch.float32
+  assert actor.last_vel_pred is not None
+  loss = (-logp).mean() + actor.last_vel_pred.float().pow(2).mean()
+  loss.backward()
+  for p in actor.parameters():
+    if p.grad is not None:
+      assert torch.isfinite(p.grad).all()

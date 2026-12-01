@@ -171,6 +171,73 @@ class CReFActorModel(MLPModel):
     self.last_vel_pred: torch.Tensor | None = None
     self.last_highway_gate: torch.Tensor | None = None
 
+    # Inference-only rollout cache for repeated 20 Hz depth frames at 50 Hz control.
+    self._rollout_depth: torch.Tensor | None = None
+    self._rollout_df: torch.Tensor | None = None
+    self._rollout_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+    self._rollout_ed: torch.Tensor | None = None
+    self._rollout_cache_valid: torch.Tensor | None = None
+    self._rollout_cache_dtype: torch.dtype | None = None
+
+  def to(self, *args, **kwargs):
+    res = super().to(*args, **kwargs)
+    self.invalidate_rollout_cache()
+    # Keep 4D Conv2d weights in channels_last (NHWC) on CUDA for Ada/Ampere Tensor Cores.
+    first_conv = self.depth_tokenizer.conv[0]
+    if isinstance(first_conv, nn.Conv2d) and first_conv.weight.is_cuda:
+      self.depth_tokenizer.to(memory_format=torch.channels_last)
+      self.depth_compressor.to(memory_format=torch.channels_last)
+    return res
+
+  def invalidate_rollout_cache(self) -> None:
+    """Clear inference-mode rollout depth feature cache (e.g. after weight updates)."""
+    self._rollout_depth = None
+    self._rollout_df = None
+    self._rollout_kv = None
+    self._rollout_ed = None
+    self._rollout_cache_valid = None
+    self._rollout_cache_dtype = None
+
+  def _prepare_depth_for_conv(self, depth: torch.Tensor) -> torch.Tensor:
+    if depth.is_cuda:
+      return depth.contiguous(memory_format=torch.channels_last)
+    return depth
+
+  def _encode_depth_branch(
+    self, depth: torch.Tensor
+  ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | torch.Tensor]:
+    """Run depth compressor, depth tokenizer, and depth-side attention projections."""
+    depth_in = self._prepare_depth_for_conv(depth)
+    depth_feat = self.depth_compressor(depth_in)
+    z_d = self.depth_tokenizer(depth_in)  # [U, N, d]
+    if self.cross_attn is not None:
+      return depth_feat, self.cross_attn.project_kv(z_d)
+    assert self.depth_ln_ablation is not None
+    return depth_feat, self.depth_ln_ablation(z_d).mean(dim=1)
+
+  def _fuse_with_preprojected(
+    self,
+    proprio_norm: torch.Tensor,
+    v_hat: torch.Tensor,
+    depth_proj: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
+    gather_idx: torch.Tensor | None = None,
+  ) -> torch.Tensor:
+    v_in = v_hat.detach() if self.detach_estimator else v_hat
+    e_p = self.proprio_tokenizer(proprio_norm, v_in)  # [M, d]
+    if self.cross_attn is not None:
+      assert isinstance(depth_proj, tuple)
+      k_u, v_u = depth_proj
+      if gather_idx is not None:
+        k, v = k_u[gather_idx], v_u[gather_idx]
+      else:
+        k, v = k_u, v_u
+      x_t = self.cross_attn.attend_preprojected(e_p, k, v)
+    else:
+      assert isinstance(depth_proj, torch.Tensor)
+      e_d = depth_proj[gather_idx] if gather_idx is not None else depth_proj
+      x_t = torch.cat([e_p, e_d], dim=-1)
+    return self.fusion(x_t)
+
   def _get_obs_dim(
     self, obs: TensorDict, obs_groups: dict[str, list[str]], obs_set: str
   ) -> tuple[list[str], int]:
@@ -194,7 +261,7 @@ class CReFActorModel(MLPModel):
   def _fuse_multimodal(
     self, proprio_norm: torch.Tensor, depth: torch.Tensor, v_hat: torch.Tensor
   ) -> torch.Tensor:
-    z_d = self.depth_tokenizer(depth)  # [M, N, d]
+    z_d = self.depth_tokenizer(self._prepare_depth_for_conv(depth))  # [M, N, d]
     v_in = v_hat.detach() if self.detach_estimator else v_hat
     e_p = self.proprio_tokenizer(proprio_norm, v_in)  # [M, d]
     if self.cross_attn is not None:
@@ -213,13 +280,78 @@ class CReFActorModel(MLPModel):
     est_state: tuple[torch.Tensor, torch.Tensor] | None,
   ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
     proprio_norm = self.obs_normalizer(proprio)
-    depth_feat = self.depth_compressor(depth)
+    depth_feat, depth_proj = self._encode_depth_branch(depth)
     v_hat, (h_est_next, c_est_next) = self.velocity_estimator.forward_step(
       proprio_norm, depth_feat, est_state
     )
-    f_t = self._fuse_multimodal(proprio_norm, depth, v_hat)
+    f_t = self._fuse_with_preprojected(proprio_norm, v_hat, depth_proj)
     y_t, h_gru_next, beta = self.recurrent_fusion.forward_step(f_t, h_gru)
     return y_t, (h_gru_next, h_est_next, c_est_next), v_hat, beta
+
+  def _encode_depth_rollout_cached(
+    self, depth: torch.Tensor
+  ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | torch.Tensor]:
+    """Encode depth during inference-mode rollout, reusing features on unchanged frames."""
+    batch_size = depth.shape[0]
+    amp_dtype = (
+      torch.get_autocast_dtype(depth.device.type)
+      if torch.is_autocast_enabled(depth.device.type)
+      else depth.dtype
+    )
+    cache_mismatch = (
+      self._rollout_depth is None
+      or self._rollout_df is None
+      or self._rollout_cache_valid is None
+      or self._rollout_depth.shape != depth.shape
+      or self._rollout_depth.device != depth.device
+      or self._rollout_cache_dtype != amp_dtype
+    )
+    if cache_mismatch:
+      depth_feat, depth_proj = self._encode_depth_branch(depth)
+      self._rollout_depth = depth.clone()
+      self._rollout_df = depth_feat
+      if isinstance(depth_proj, tuple):
+        self._rollout_kv = depth_proj
+        self._rollout_ed = None
+      else:
+        self._rollout_kv = None
+        self._rollout_ed = depth_proj
+      self._rollout_cache_valid = torch.ones(batch_size, dtype=torch.bool, device=depth.device)
+      self._rollout_cache_dtype = amp_dtype
+      return depth_feat, depth_proj
+
+    assert self._rollout_depth is not None
+    assert self._rollout_df is not None
+    assert self._rollout_cache_valid is not None
+    changed = ~self._rollout_cache_valid | (depth != self._rollout_depth).amax(dim=(-3, -2, -1))
+    if bool(changed.all()):
+      depth_feat, depth_proj = self._encode_depth_branch(depth)
+      self._rollout_depth.copy_(depth)
+      self._rollout_df = depth_feat
+      if isinstance(depth_proj, tuple):
+        self._rollout_kv = depth_proj
+      else:
+        self._rollout_ed = depth_proj
+      self._rollout_cache_valid.fill_(True)
+      return depth_feat, depth_proj
+
+    if bool(changed.any()):
+      depth_feat_new, depth_proj_new = self._encode_depth_branch(depth[changed])
+      self._rollout_depth[changed] = depth[changed]
+      self._rollout_df[changed] = depth_feat_new
+      if isinstance(depth_proj_new, tuple):
+        assert self._rollout_kv is not None
+        self._rollout_kv[0][changed] = depth_proj_new[0]
+        self._rollout_kv[1][changed] = depth_proj_new[1]
+      else:
+        assert self._rollout_ed is not None
+        self._rollout_ed[changed] = depth_proj_new
+      self._rollout_cache_valid[changed] = True
+
+    depth_proj_out: tuple[torch.Tensor, torch.Tensor] | torch.Tensor = (
+      self._rollout_kv if self._rollout_kv is not None else self._rollout_ed  # type: ignore[assignment]
+    )
+    return self._rollout_df, depth_proj_out
 
   def get_latent(
     self,
@@ -237,14 +369,23 @@ class CReFActorModel(MLPModel):
         if self._h_est is not None and self._c_est is not None
         else None
       )
-      y_t, (h_gru_next, h_est_next, c_est_next), v_hat, beta = (
-        self._forward_step_stateless(
-          proprio=proprio,
-          depth=depth,
-          h_gru=self._h_gru,
-          est_state=est_state,
+      if not torch.is_grad_enabled():
+        proprio_norm = self.obs_normalizer(proprio)
+        depth_feat, depth_proj = self._encode_depth_rollout_cached(depth)
+        v_hat, (h_est_next, c_est_next) = self.velocity_estimator.forward_step(
+          proprio_norm, depth_feat, est_state
         )
-      )
+        f_t = self._fuse_with_preprojected(proprio_norm, v_hat, depth_proj)
+        y_t, h_gru_next, beta = self.recurrent_fusion.forward_step(f_t, self._h_gru)
+      else:
+        y_t, (h_gru_next, h_est_next, c_est_next), v_hat, beta = (
+          self._forward_step_stateless(
+            proprio=proprio,
+            depth=depth,
+            h_gru=self._h_gru,
+            est_state=est_state,
+          )
+        )
       self._h_gru = h_gru_next
       self._h_est = h_est_next
       self._c_est = c_est_next
@@ -253,6 +394,7 @@ class CReFActorModel(MLPModel):
       return y_t
 
     # Batched PPO update mode: padded trajectories [T, N_traj, ...]
+    self.invalidate_rollout_cache()
     if hidden_state is None:
       raise ValueError("Hidden states must be passed to CReFActorModel during PPO update.")
     h_gru_0, h_est_0, c_est_0 = hidden_state
@@ -261,25 +403,54 @@ class CReFActorModel(MLPModel):
     flat_mask = masks.reshape(-1)
     proprio_flat = proprio.reshape(total_steps, -1)
     depth_flat = depth.reshape(total_steps, *self.depth_shape)
+    all_valid = bool(flat_mask.all())
 
-    if bool(flat_mask.all()):
-      proprio_norm = self.obs_normalizer(proprio_flat)
-      depth_feat = self.depth_compressor(depth_flat)
-      v_hat_seq = self.velocity_estimator.forward_sequence(
-        proprio_norm.view(t_steps, n_traj, -1),
-        depth_feat.view(t_steps, n_traj, -1),
-        (h_est_0, c_est_0),
-      )  # [T, N_traj, 3]
-      f_seq = self._fuse_multimodal(
-        proprio_norm, depth_flat, v_hat_seq.reshape(total_steps, 3)
-      ).view(t_steps, n_traj, -1)
+    # Exact temporal deduplication: 20 Hz depth held across 50 Hz control steps repeats
+    # identical frames along time. Encode CNNs and depth-side K/V projections only on
+    # unique valid frames and gather back (exact forward output & exact summed gradients).
+    is_new = masks.clone()
+    if t_steps > 1:
+      depth_changed = (depth[1:] != depth[:-1]).amax(dim=(-3, -2, -1))
+      is_new[1:] = masks[1:] & (depth_changed | ~masks[:-1])
+
+    is_new_nt = is_new.transpose(0, 1).reshape(-1)
+    unique_idx_nt = torch.nonzero(is_new_nt, as_tuple=True)[0]
+    num_unique = int(unique_idx_nt.shape[0])
+
+    if all_valid:
+      valid_idx: torch.Tensor | None = None
+      proprio_valid = self.obs_normalizer(proprio_flat)
+      num_valid = total_steps
     else:
-      # Encode only valid (unpadded) frames to avoid redundant CNN/attention activations.
       valid_idx = torch.nonzero(flat_mask, as_tuple=True)[0]
       proprio_valid = self.obs_normalizer(proprio_flat[valid_idx])
-      depth_valid = depth_flat[valid_idx]
-      depth_feat_valid = self.depth_compressor(depth_valid)
+      num_valid = int(valid_idx.shape[0])
 
+    has_duplicates = num_unique < num_valid
+    if has_duplicates:
+      map_nt = is_new_nt.cumsum(0) - 1
+      map_tn = map_nt.view(n_traj, t_steps).transpose(0, 1).reshape(-1)
+      valid_map: torch.Tensor | None = map_tn if all_valid else map_tn[valid_idx]
+      depth_nt = depth.transpose(0, 1).reshape(total_steps, *self.depth_shape)
+      depth_feat_u, depth_proj_u = self._encode_depth_branch(depth_nt[unique_idx_nt])
+      depth_feat_valid = depth_feat_u[valid_map]
+    else:
+      valid_map = None
+      depth_valid = depth_flat if all_valid else depth_flat[valid_idx]
+      depth_feat_valid, depth_proj_u = self._encode_depth_branch(depth_valid)
+
+    if all_valid:
+      v_hat_seq = self.velocity_estimator.forward_sequence(
+        proprio_valid.view(t_steps, n_traj, -1),
+        depth_feat_valid.view(t_steps, n_traj, -1),
+        (h_est_0, c_est_0),
+      )  # [T, N_traj, 3]
+      v_hat_valid = v_hat_seq.reshape(total_steps, 3)
+      f_seq = self._fuse_with_preprojected(
+        proprio_valid, v_hat_valid, depth_proj_u, gather_idx=valid_map
+      ).view(t_steps, n_traj, -1)
+    else:
+      assert valid_idx is not None
       proprio_padded = proprio_valid.new_zeros((total_steps, proprio_valid.shape[-1]))
       proprio_padded[valid_idx] = proprio_valid
       depth_feat_padded = depth_feat_valid.new_zeros(
@@ -294,7 +465,9 @@ class CReFActorModel(MLPModel):
       )  # [T, N_traj, 3]
 
       v_hat_valid = v_hat_seq.reshape(total_steps, 3)[valid_idx]
-      f_valid = self._fuse_multimodal(proprio_valid, depth_valid, v_hat_valid)
+      f_valid = self._fuse_with_preprojected(
+        proprio_valid, v_hat_valid, depth_proj_u, gather_idx=valid_map
+      )
       f_padded = f_valid.new_zeros((total_steps, f_valid.shape[-1]))
       f_padded[valid_idx] = f_valid
       f_seq = f_padded.view(t_steps, n_traj, -1)
@@ -314,19 +487,24 @@ class CReFActorModel(MLPModel):
   ) -> None:
     if hidden_state is not None:
       self._h_gru, self._h_est, self._c_est = hidden_state
+      self.invalidate_rollout_cache()
       return
     if dones is None:
       self._h_gru = None
       self._h_est = None
       self._c_est = None
+      self.invalidate_rollout_cache()
       return
-    mask = ~dones.bool().view(1, -1, 1)
+    done_bool = dones.bool()
+    mask = ~done_bool.view(1, -1, 1)
     if self._h_gru is not None:
       self._h_gru = self._h_gru * mask
     if self._h_est is not None:
       self._h_est = self._h_est * mask
     if self._c_est is not None:
       self._c_est = self._c_est * mask
+    if self._rollout_cache_valid is not None and self._rollout_cache_valid.shape[0] == done_bool.shape[0]:
+      self._rollout_cache_valid = self._rollout_cache_valid & ~done_bool
 
   def detach_hidden_state(self, dones: torch.Tensor | None = None) -> None:
     if dones is None:
@@ -350,6 +528,24 @@ class CReFActorModel(MLPModel):
       self._c_est = torch.where(
         d_mask, self._c_est.detach(), self._c_est
       )
+
+  def forward(
+    self,
+    obs: TensorDict,
+    masks: torch.Tensor | None = None,
+    hidden_state: HiddenStateTuple = None,
+    stochastic_output: bool = False,
+  ) -> torch.Tensor:
+    """Forward pass keeping the policy head and GaussianDistribution in FP32."""
+    latent = self.get_latent(obs, masks=masks, hidden_state=hidden_state)
+    with torch.amp.autocast(device_type=latent.device.type, enabled=False):
+      mlp_output = self.mlp(latent.float())
+      if self.distribution is not None:
+        if stochastic_output:
+          self.distribution.update(mlp_output)
+          return self.distribution.sample()
+        return self.distribution.deterministic_output(mlp_output)
+      return mlp_output
 
   def as_onnx(self) -> nn.Module:
     return _OnnxCReFActor(self)

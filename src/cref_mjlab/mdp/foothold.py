@@ -6,6 +6,7 @@ import math
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from mjlab.entity import Entity
 from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.sensor import ContactSensor, RayCastSensor
@@ -15,6 +16,17 @@ from cref_mjlab.mdp.rewards import foot_vertical_contact_mask
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
   from mjlab.managers.reward_manager import RewardTermCfg
+
+_EYE3_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _get_eye3(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+  key = (device, dtype)
+  eye = _EYE3_CACHE.get(key)
+  if eye is None:
+    eye = torch.eye(3, device=device, dtype=dtype).view(1, 1, 3, 3)
+    _EYE3_CACHE[key] = eye
+  return eye
 
 
 def extract_foothold_candidates(
@@ -63,33 +75,55 @@ def extract_foothold_candidates(
     points_local[..., 0] >= forward_min_x.view(-1, 1, 1)
   )
 
-  # Unfold [M, Nx, Ny, 3] -> [M, Wx, Wy, 3, window_x_steps, window_y_steps].
-  win_w = points_world.unfold(1, window_x_steps, 1).unfold(2, window_y_steps, 1)
-  win_v = gated_valid.unfold(1, window_x_steps, 1).unfold(2, window_y_steps, 1)
+  m_count = points_local.shape[0]
+  dtype = points_world.dtype
+  v_f = gated_valid.to(dtype)  # [M, Nx, Ny]
 
-  m_count, wx, wy = win_w.shape[0], win_w.shape[1], win_w.shape[2]
-  num_win = wx * wy
-  win_pts = window_x_steps * window_y_steps
+  # Center each foot's point cloud around its masked valid mean to keep coordinates
+  # O(1 m) and avoid float32 cancellation in E[p p^T] - E[p]E[p]^T.
+  pts_zeroed = torch.where(gated_valid.unsqueeze(-1), points_world, 0.0)
+  total_valid = v_f.sum(dim=(1, 2), keepdim=True).clamp(min=1.0).unsqueeze(-1)
+  origin = pts_zeroed.sum(dim=(1, 2), keepdim=True) / total_valid  # [M, 1, 1, 3]
+  p = torch.where(gated_valid.unsqueeze(-1), points_world - origin, 0.0)
+  px, py, pz = p[..., 0], p[..., 1], p[..., 2]
 
-  # Reshape to [M, K, P, 3] and [M, K, P].
-  pts = win_w.permute(0, 1, 2, 4, 5, 3).reshape(m_count, num_win, win_pts, 3)
-  v_mask = win_v.reshape(m_count, num_win, win_pts)
+  # Pack 10 sufficient-statistic channels [v, x, y, z, xx, xy, xz, yy, yz, zz]
+  # and sum over every (window_x_steps x window_y_steps) stride-1 window via avg_pool2d.
+  feats = torch.stack(
+    (v_f, px, py, pz, px * px, px * py, px * pz, py * py, py * pz, pz * pz),
+    dim=1,
+  )
+  area = float(window_x_steps * window_y_steps)
+  sums = F.avg_pool2d(
+    feats, kernel_size=(window_x_steps, window_y_steps), stride=1
+  ) * area  # [M, 10, Wx, Wy]
+  sums = sums.flatten(2).transpose(1, 2)  # [M, K, 10]
+  num_win = sums.shape[1]
 
-  counts = v_mask.sum(dim=-1)  # [M, K]
-  has_enough = counts >= min_points_per_window
-  denom_mean = counts.clamp(min=1).to(pts.dtype).unsqueeze(-1)
+  counts = sums[..., 0]  # [M, K]
+  has_enough = counts >= (min_points_per_window - 0.5)
+  denom_mean = counts.clamp(min=1.0).unsqueeze(-1)
+  mu_rel = sums[..., 1:4] / denom_mean  # [M, K, 3]
+  mu = mu_rel + origin.squeeze(1)  # [M, K, 3]
 
-  v_f = v_mask.to(pts.dtype).unsqueeze(-1)  # [M, K, P, 1]
-  pts_masked = pts * v_f
-  mu = pts_masked.sum(dim=-2) / denom_mean  # [M, K, 3]
-
-  # Eq. (17): Sample covariance with 1 / max(n - 1, 1).
-  diff = (pts - mu.unsqueeze(-2)) * v_f
-  denom_cov = (counts - 1).clamp(min=1).to(pts.dtype).view(m_count, num_win, 1, 1)
-  cov = torch.einsum("mkpi,mkpj->mkij", diff, diff) / denom_cov
-  # Symmetrize covariance matrices.
-  cov = 0.5 * (cov + cov.transpose(-1, -2))
-  eye = torch.eye(3, device=pts.device, dtype=pts.dtype).view(1, 1, 3, 3)
+  # Eq. (17): Sample covariance (sum(p p^T) - n * mu_rel mu_rel^T) / max(n - 1, 1).
+  denom_cov = (counts - 1.0).clamp(min=1.0)
+  mx, my, mz = mu_rel[..., 0], mu_rel[..., 1], mu_rel[..., 2]
+  c00 = (sums[..., 4] - counts * mx * mx) / denom_cov
+  c01 = (sums[..., 5] - counts * mx * my) / denom_cov
+  c02 = (sums[..., 6] - counts * mx * mz) / denom_cov
+  c11 = (sums[..., 7] - counts * my * my) / denom_cov
+  c12 = (sums[..., 8] - counts * my * mz) / denom_cov
+  c22 = (sums[..., 9] - counts * mz * mz) / denom_cov
+  cov = torch.stack(
+    (
+      torch.stack((c00, c01, c02), dim=-1),
+      torch.stack((c01, c11, c12), dim=-1),
+      torch.stack((c02, c12, c22), dim=-1),
+    ),
+    dim=-2,
+  )
+  eye = _get_eye3(points_world.device, dtype)
   cov = torch.where(has_enough.view(m_count, num_win, 1, 1), cov, eye)
 
   # Eq. (18): Closed-form 3x3 symmetric eigendecomposition (avoids cuSOLVER O(GB) workspace).
@@ -98,7 +132,7 @@ def extract_foothold_candidates(
   # Eq. (19): Roughness rho = sqrt(max(lambda_1, 0)).
   roughness = torch.sqrt(lambda_1.clamp(min=0.0))
 
-  h_min_t = torch.as_tensor(h_min, device=pts.device, dtype=pts.dtype)
+  h_min_t = torch.as_tensor(h_min, device=points_world.device, dtype=dtype)
   if h_min_t.ndim == 0:
     h_min_t = h_min_t.view(1, 1)
   else:
@@ -111,7 +145,7 @@ def extract_foothold_candidates(
     & (normal_1[..., 2].abs() > eta_th)
     & (mu[..., 2] > h_min_t)
   )
-  cand_pos_w = torch.where(cand_valid.unsqueeze(-1), mu, torch.zeros_like(mu))
+  cand_pos_w = torch.where(cand_valid.unsqueeze(-1), mu, 0.0)
   return cand_pos_w, cand_valid
 
 

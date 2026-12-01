@@ -23,6 +23,7 @@ def make_front_depth_camera_cfg(
   name: str = "cam_front_depth",
   width: int = 64,
   height: int = 48,
+  enabled_geom_groups: tuple[int, ...] = (0, 3),
 ) -> CameraSensorCfg:
   """Create waist-mounted cam_front_depth CameraSensorCfg (64x48 planar depth)."""
   return CameraSensorCfg(
@@ -36,7 +37,7 @@ def make_front_depth_camera_cfg(
     data_types=("depth",),
     use_textures=False,
     use_shadows=False,
-    enabled_geom_groups=(0,),
+    enabled_geom_groups=enabled_geom_groups,
   )
 
 
@@ -53,10 +54,9 @@ def normalize_depth_tensor(
   """
   if raw_depth.ndim != 4 or raw_depth.shape[-1] != 1:
     raise ValueError(f"Expected raw_depth shape [B, H, W, 1], got {tuple(raw_depth.shape)}")
-  depth = torch.where(raw_depth <= 0.0, torch.full_like(raw_depth, d_max), raw_depth)
-  depth = depth.clamp(min=near_clip, max=d_max)
-  norm = depth / d_max - 0.5
-  return norm.permute(0, 3, 1, 2).contiguous()
+  depth = torch.where(raw_depth <= 0.0, d_max, raw_depth)
+  depth.clamp_(min=near_clip, max=d_max).div_(d_max).sub_(0.5)
+  return depth.permute(0, 3, 1, 2).contiguous()
 
 
 class DepthObservationTerm(ManagerTermBase):
@@ -114,8 +114,14 @@ class DepthObservationTerm(ManagerTermBase):
       sensor: CameraSensor = env.scene[self.sensor_name]
       raw = sensor.data.depth
       assert raw is not None, f"CameraSensor '{self.sensor_name}' has no depth data."
-      fresh = normalize_depth_tensor(raw, near_clip=self.near_clip, d_max=self.d_max)
-      self._cached_depth[refresh_mask] = fresh[refresh_mask]
+      if bool(refresh_mask.all()):
+        self._cached_depth.copy_(
+          normalize_depth_tensor(raw, near_clip=self.near_clip, d_max=self.d_max)
+        )
+      else:
+        self._cached_depth[refresh_mask] = normalize_depth_tensor(
+          raw[refresh_mask], near_clip=self.near_clip, d_max=self.d_max
+        )
       # Reset timer for freshly reset envs; preserve remainder phase for periodic envs.
       periodic_mask = refresh_mask & ~self._needs_refresh
       self._elapsed_s[self._needs_refresh] = 0.0

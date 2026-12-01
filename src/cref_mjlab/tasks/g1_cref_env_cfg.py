@@ -67,10 +67,17 @@ from cref_mjlab.terrains import make_cref_train_terrain_cfg
 def make_g1_cref_env_cfg(
   play: bool = False,
   use_fcqr: bool = False,
+  depth_self_occlusion: bool = True,
 ) -> ManagerBasedRlEnvCfg:
   """Create Unitree G1 CReF depth-conditioned locomotion environment config."""
+  cam_geom_groups = (0, 3) if depth_self_occlusion else (0,)
   sensors = (
-    make_front_depth_camera_cfg(name="cam_front_depth", width=64, height=48),
+    make_front_depth_camera_cfg(
+      name="cam_front_depth",
+      width=64,
+      height=48,
+      enabled_geom_groups=cam_geom_groups,
+    ),
     RayCastSensorCfg(
       name="terrain_scan",
       frame=ObjRef(type="body", name="pelvis", entity="robot"),
@@ -384,8 +391,8 @@ def make_g1_cref_env_cfg(
     terminations=terminations,
     curriculum=curriculum,
     sim=SimulationCfg(
-      nconmax=256,
-      nccdmax=16,
+      nconmax=64,
+      nccdmax=4,
       contact_sensor_maxmatch=64,
       mujoco=MujocoCfg(
         timestep=float(G1_MODEL["physics_dt_s"]),

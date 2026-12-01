@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class DepthTokenizer(nn.Module):
@@ -13,11 +14,11 @@ class DepthTokenizer(nn.Module):
     super().__init__()
     self.conv = nn.Sequential(
       nn.Conv2d(in_channels, 32, kernel_size=5, stride=2, padding=2),
-      nn.ELU(),
+      nn.ELU(inplace=True),
       nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
-      nn.ELU(),
+      nn.ELU(inplace=True),
       nn.Conv2d(64, token_dim, kernel_size=3, stride=2, padding=1),
-      nn.ELU(),
+      nn.ELU(inplace=True),
     )
     with torch.no_grad():
       dummy = torch.zeros(1, in_channels, height, width)
@@ -42,15 +43,15 @@ class DepthCompressor(nn.Module):
     super().__init__()
     self.net = nn.Sequential(
       nn.Conv2d(in_channels, 16, kernel_size=5, stride=2, padding=2),
-      nn.ELU(),
+      nn.ELU(inplace=True),
       nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
-      nn.ELU(),
+      nn.ELU(inplace=True),
       nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
-      nn.ELU(),
+      nn.ELU(inplace=True),
       nn.AdaptiveAvgPool2d((2, 2)),
       nn.Flatten(),
       nn.Linear(64 * 4, out_dim),
-      nn.ELU(),
+      nn.ELU(inplace=True),
     )
     self.out_dim = out_dim
 
@@ -116,13 +117,36 @@ class CrossModalAttention(nn.Module):
     self.attn = nn.MultiheadAttention(
       embed_dim=token_dim, num_heads=num_heads, bias=False, batch_first=True
     )
+    self.token_dim = token_dim
+    self.num_heads = num_heads
+    self.head_dim = token_dim // num_heads
+    self._scale = self.head_dim**-0.5
+
+  def project_kv(self, z_d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project depth tokens [U, N, d] into multi-head K, V each [U, H, N, D]."""
+    e_d = self.ln_depth(z_d)  # [U, N, d]
+    _, w_k, w_v = self.attn.in_proj_weight.chunk(3, dim=0)
+    u_count, n_tok, _ = e_d.shape
+    k = F.linear(e_d, w_k).view(u_count, n_tok, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+    v = F.linear(e_d, w_v).view(u_count, n_tok, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+    return k, v
+
+  def attend_preprojected(
+    self, e_p: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+  ) -> torch.Tensor:
+    """Compute x_t = [e_p; MHA(Q, K, V)] of shape [B, 2*d] from pre-projected K, V."""
+    w_q = self.attn.in_proj_weight[: self.token_dim]
+    b_count = e_p.shape[0]
+    q = F.linear(self.ln_proprio(e_p), w_q).view(b_count, self.num_heads, 1, self.head_dim)
+    scores = torch.matmul(q, k.transpose(-2, -1)) * self._scale  # [B, H, 1, N]
+    attn_out = torch.matmul(F.softmax(scores, dim=-1), v).reshape(b_count, self.token_dim)
+    e_bar = F.linear(attn_out, self.attn.out_proj.weight, self.attn.out_proj.bias)
+    return torch.cat([e_p, e_bar], dim=-1)
 
   def forward(self, e_p: torch.Tensor, z_d: torch.Tensor) -> torch.Tensor:
     """Compute x_t = [e_p; MHA(Q, K, V)] of shape [B, 2*d]."""
-    q = self.ln_proprio(e_p).unsqueeze(1)  # [B, 1, d]
-    e_d = self.ln_depth(z_d)  # [B, N, d]
-    e_bar, _ = self.attn(q, e_d, e_d, need_weights=False)  # [B, 1, d]
-    return torch.cat([e_p, e_bar.squeeze(1)], dim=-1)
+    k, v = self.project_kv(z_d)
+    return self.attend_preprojected(e_p, k, v)
 
 
 class GatedResidualFusion(nn.Module):

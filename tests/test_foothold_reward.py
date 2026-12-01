@@ -94,6 +94,63 @@ def test_touchdown_exponential_formula_matches_eq23() -> None:
   assert math.exp(-d_xz / s_xz) == pytest.approx(math.exp(-1.0))
 
 
+def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None:
+  """Verify avg_pool2d box-sum foothold extraction matches two-pass unfold+einsum."""
+  torch.manual_seed(42)
+  m_count, nx, ny = 8, 17, 7
+  wx_k, wy_k = 7, 3
+  xs = torch.arange(nx, dtype=torch.float32) * 0.04
+  ys = (torch.arange(ny, dtype=torch.float32) - (ny // 2)) * 0.04
+  gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+  pts_local = torch.stack([gx, gy, torch.zeros_like(gx)], dim=-1).unsqueeze(0).repeat(m_count, 1, 1, 1)
+  # Add slight noise + stair step + large world translation (~50 m) to test FP32 stability.
+  pts_local[..., 2] = 0.003 * torch.randn(m_count, nx, ny)
+  pts_local[:, 9:, :, 2] += 0.18
+  offset = torch.tensor([52.3, -37.8, 1.4]).view(1, 1, 1, 3)
+  pts_world = pts_local + offset
+  valid_mask = torch.rand(m_count, nx, ny) > 0.15
+  # Make (0, 0) invalid in half of batches to verify masked-mean anchoring.
+  valid_mask[: m_count // 2, 0, 0] = False
+  fwd_min_x = torch.linspace(0.0, 0.25, m_count)
+  h_min = torch.full((m_count,), 0.9)
+
+  cand_pos, cand_valid = extract_foothold_candidates(
+    points_local=pts_local,
+    points_world=pts_world,
+    valid_mask=valid_mask,
+    forward_min_x=fwd_min_x,
+    window_x_steps=wx_k,
+    window_y_steps=wy_k,
+    r_th=0.015,
+    eta_th=0.95,
+    h_min=h_min,
+  )
+
+  # Reference two-pass unfold + einsum covariance.
+  from cref_mjlab.mdp.foothold import _sym_eigh_3x3_smallest
+
+  gated = valid_mask & (pts_local[..., 0] >= fwd_min_x.view(-1, 1, 1))
+  win_w = pts_world.unfold(1, wx_k, 1).unfold(2, wy_k, 1)
+  win_v = gated.unfold(1, wx_k, 1).unfold(2, wy_k, 1)
+  k_cnt = win_w.shape[1] * win_w.shape[2]
+  pts = win_w.permute(0, 1, 2, 4, 5, 3).reshape(m_count, k_cnt, wx_k * wy_k, 3)
+  vm = win_v.reshape(m_count, k_cnt, wx_k * wy_k)
+  counts = vm.sum(dim=-1)
+  has_enough = counts >= 4
+  vf = vm.float().unsqueeze(-1)
+  mu = (pts * vf).sum(dim=-2) / counts.clamp(min=1).float().unsqueeze(-1)
+  diff = (pts - mu.unsqueeze(-2)) * vf
+  cov = torch.einsum("mkpi,mkpj->mkij", diff, diff) / (counts - 1).clamp(min=1).float().view(m_count, k_cnt, 1, 1)
+  cov = 0.5 * (cov + cov.transpose(-1, -2))
+  cov = torch.where(has_enough.view(m_count, k_cnt, 1, 1), cov, torch.eye(3).view(1, 1, 3, 3))
+  lam1, n1 = _sym_eigh_3x3_smallest(cov)
+  ref_valid = has_enough & (torch.sqrt(lam1.clamp(min=0.0)) < 0.015) & (n1[..., 2].abs() > 0.95) & (mu[..., 2] > h_min.view(m_count, 1))
+  ref_pos = torch.where(ref_valid.unsqueeze(-1), mu, 0.0)
+
+  assert torch.equal(cand_valid, ref_valid)
+  assert torch.allclose(cand_pos, ref_pos, atol=1e-5)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")
 def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -> None:
   from mjlab.envs import ManagerBasedRlEnv

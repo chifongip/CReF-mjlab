@@ -60,6 +60,15 @@ def test_g1_urdf_sha256_and_spec_kinematics() -> None:
     ]
     assert len(foot_geoms) == 4
 
+  # All robot collision geoms must be analytic primitives in group 3 (zero STL collision meshes
+  # and zero robot geoms in group 0, keeping group 0 strictly terrain-only for raycasts).
+  for i in range(model.ngeom):
+    if model.geom_contype[i]:
+      assert int(model.geom_group[i]) == 3
+      assert model.geom_type[i] != mujoco.mjtGeom.mjGEOM_MESH
+    else:
+      assert int(model.geom_group[i]) != 0
+
 
 def test_depth_normalization_remaps_misses() -> None:
   raw = torch.tensor([[[[0.0], [0.05], [1.5], [4.5]]]], dtype=torch.float32)
