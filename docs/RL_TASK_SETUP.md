@@ -23,6 +23,7 @@ Primary configuration sources:
 | `CReF-G1-NoGRF` | `no_grf` (matched residual MLP block) | Foothold placement (Eq. 17–23) | Table II / III ablation |
 | `CReF-G1-NoHighwayGate` | `no_highway_gate` (direct GRU readout) | Foothold placement (Eq. 17–23) | Table II / III ablation |
 | `CReF-G1-FCQR` | `full` | FCQR penalty baseline | Fig. 4 foothold comparison |
+| `CReF-G1-Flat` | `full` (Cross-Attn + GRF + GRU + Highway Gate) | Foothold placement (Eq. 17–23) | Flat-plane-only gait diagnostic (identical observations, actions, commands, rewards, and model on `terrain_type="plane"`, no curriculum) |
 
 ---
 
@@ -203,11 +204,11 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 
 ### Play / Evaluation Overrides (`play=True`)
 - `scene.num_envs = 1` (overridable via `uv run play ... --num-envs N`), `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`, and `rewards["foothold_placement"].params["debug_vis"] = True` (when `foothold_placement` is active).
-- Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`; prepends `randomize_terrain` (`mode="reset"`) ahead of `reset_base` for interactive playback (popped automatically by `cref_mjlab.rl.eval_utils.make_eval_env_and_actor` for deterministic benchmark runs).
-- Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 4`.
+- Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`; prepends `randomize_terrain` (`mode="reset"`) ahead of `reset_base` for interactive playback on generated terrains (omitted on `CReF-G1-Flat` plane terrain, and popped automatically by `cref_mjlab.rl.eval_utils.make_eval_env_and_actor` for deterministic benchmark runs).
+- Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 4` (when `terrain_generator` is present).
 - **Viewer (`ViewerConfig`)**: Tracks `robot/torso_link` (`origin_type = ASSET_BODY`, `entity_name = "robot"`, `body_name = "torso_link"`, `distance = 3.0`, `elevation = -5.0`, `azimuth = 90.0`) with `reward_bar_max_terms = 25` so all 23 reward terms display in Viser.
 - **Checkpoints & Playback (`CReFOnPolicyRunner`, `CReFRunnerCfg`)**:
-  - All five tasks write under `experiment_name = "cref_g1"` with variant-scoped `load_run = ".*_{run_name}$"` so `--checkpoint-file latest` and `--agent.resume True` stay isolated per task variant.
+  - All six tasks write under `experiment_name = "cref_g1"` with variant-scoped `load_run = ".*_{run_name}$"` so `--checkpoint-file latest` and `--agent.resume True` stay isolated per task variant.
   - `CReFOnPolicyRunner.load()` supports both full training checkpoints and lightweight actor-only playback checkpoints (also exportable via `save_playback_checkpoint()`), preserves `common_step_counter` during actor-only playback (`load_cfg={"actor": True}`), and resets recurrent hidden states + depth rollout caches on weight load/hot-swap.
 
 ### CReF Actor, Critic & `CReFPPO` (`src/cref_mjlab/rl/config.py`)

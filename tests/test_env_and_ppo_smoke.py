@@ -26,6 +26,7 @@ def test_all_cref_tasks_registered() -> None:
     "CReF-G1-NoGRF",
     "CReF-G1-NoHighwayGate",
     "CReF-G1-FCQR",
+    "CReF-G1-Flat",
   ):
     assert task_id in tasks
 

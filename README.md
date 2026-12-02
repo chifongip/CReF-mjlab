@@ -23,6 +23,7 @@ Registered tasks:
 - `CReF-G1-NoGRF` (Ablation: matched-depth/width residual MLP)
 - `CReF-G1-NoHighwayGate` (Ablation: decode directly from GRU feature)
 - `CReF-G1-FCQR` (Foothold reward replaced with BeamDojo-style FCQR baseline)
+- `CReF-G1-Flat` (Flat-plane-only diagnostic task with full CReF model and Table I rewards)
 
 ## Local Smoke Tests & Benchmarks
 

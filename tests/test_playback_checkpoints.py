@@ -25,6 +25,7 @@ ALL_CREF_TASKS = (
   "CReF-G1-NoGRF",
   "CReF-G1-NoHighwayGate",
   "CReF-G1-FCQR",
+  "CReF-G1-Flat",
 )
 
 
@@ -42,9 +43,17 @@ def test_play_env_and_viewer_cfg_defaults() -> None:
     assert play_cfg.viewer.reward_bar_max_terms >= len(play_cfg.rewards)
 
     event_keys = list(play_cfg.events.keys())
-    assert "randomize_terrain" in event_keys
     assert "reset_base" in event_keys
-    assert event_keys.index("randomize_terrain") < event_keys.index("reset_base")
+    if task_id == "CReF-G1-Flat":
+      assert train_cfg.scene.terrain is not None
+      assert train_cfg.scene.terrain.terrain_type == "plane"
+      assert train_cfg.scene.terrain.terrain_generator is None
+      assert train_cfg.curriculum == {}
+      assert "out_of_terrain_bounds" not in train_cfg.terminations
+      assert "randomize_terrain" not in event_keys
+    else:
+      assert "randomize_terrain" in event_keys
+      assert event_keys.index("randomize_terrain") < event_keys.index("reset_base")
 
 
 def test_latest_checkpoint_isolated_per_task_variant(tmp_path: Path) -> None:
@@ -55,6 +64,7 @@ def test_latest_checkpoint_isolated_per_task_variant(tmp_path: Path) -> None:
     "CReF-G1-NoGRF": "no_grf",
     "CReF-G1-NoHighwayGate": "no_highway_gate",
     "CReF-G1-FCQR": "fcqr",
+    "CReF-G1-Flat": "flat",
   }
 
   for idx, suffix in enumerate(expected_suffixes.values(), start=1):

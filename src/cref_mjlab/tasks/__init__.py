@@ -45,3 +45,11 @@ register_mjlab_task(
   rl_cfg=make_cref_rl_cfg(ablation="full", run_name="fcqr"),
   runner_cls=CReFOnPolicyRunner,
 )
+
+register_mjlab_task(
+  task_id="CReF-G1-Flat",
+  env_cfg=make_g1_cref_env_cfg(play=False, use_fcqr=False, flat_only=True),
+  play_env_cfg=make_g1_cref_env_cfg(play=True, use_fcqr=False, flat_only=True),
+  rl_cfg=make_cref_rl_cfg(ablation="full", run_name="flat"),
+  runner_cls=CReFOnPolicyRunner,
+)

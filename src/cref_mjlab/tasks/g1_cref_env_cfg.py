@@ -21,6 +21,7 @@ from mjlab.sensor import (
   RayCastSensorCfg,
 )
 from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 from mjlab.viewer import ViewerConfig
 
@@ -72,6 +73,7 @@ def make_g1_cref_env_cfg(
   play: bool = False,
   use_fcqr: bool = False,
   depth_self_occlusion: bool = True,
+  flat_only: bool = False,
 ) -> ManagerBasedRlEnvCfg:
   """Create Unitree G1 CReF depth-conditioned locomotion environment config."""
   cam_geom_groups = (0, 3) if depth_self_occlusion else (0,)
@@ -392,17 +394,21 @@ def make_g1_cref_env_cfg(
     "root_height_below_feet": TerminationTermCfg(
       func=root_height_below_feet_threshold, params={"min_rel_height": 0.35}
     ),
-    "out_of_terrain_bounds": TerminationTermCfg(
+  }
+  if flat_only:
+    terrain_cfg = TerrainEntityCfg(terrain_type="plane")
+    curriculum: dict[str, CurriculumTermCfg] = {}
+  else:
+    terrain_cfg = make_cref_train_terrain_cfg()
+    terminations["out_of_terrain_bounds"] = TerminationTermCfg(
       func=out_of_terrain_bounds, time_out=True
-    ),
-  }
-
-  curriculum = {
-    "terrain_levels": CurriculumTermCfg(
-      func=cref_terrain_levels_vel,
-      params={"command_name": "twist"},
-    ),
-  }
+    )
+    curriculum = {
+      "terrain_levels": CurriculumTermCfg(
+        func=cref_terrain_levels_vel,
+        params={"command_name": "twist"},
+      ),
+    }
 
   cfg = ManagerBasedRlEnvCfg(
     decimation=int(G1_MODEL["control_decimation"]),
@@ -411,7 +417,7 @@ def make_g1_cref_env_cfg(
       num_envs=4096,
       env_spacing=2.5,
       entities={"robot": make_g1_cfg()},
-      terrain=make_cref_train_terrain_cfg(),
+      terrain=terrain_cfg,
       sensors=sensors,
     ),
     observations=observations,
@@ -448,14 +454,15 @@ def make_g1_cref_env_cfg(
     if "foothold_placement" in cfg.rewards:
       cfg.rewards["foothold_placement"].params["debug_vis"] = True
     cfg.events.pop("push_robot", None)
-    cfg.events = {
-      "randomize_terrain": EventTermCfg(
-        func=envs_mdp.randomize_terrain,
-        mode="reset",
-        params={},
-      ),
-      **cfg.events,
-    }
+    if not flat_only:
+      cfg.events = {
+        "randomize_terrain": EventTermCfg(
+          func=envs_mdp.randomize_terrain,
+          mode="reset",
+          params={},
+        ),
+        **cfg.events,
+      }
     cfg.terminations.pop("out_of_terrain_bounds", None)
     cfg.curriculum = {}
     if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
