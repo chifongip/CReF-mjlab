@@ -105,30 +105,23 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
   cfg = make_cref_train_terrain_cfg()
   assert cfg.terrain_generator is not None
   assert cfg.max_init_terrain_level == 2
+  assert "flat" not in cfg.terrain_generator.sub_terrains
   gen = TerrainGenerator(cfg.terrain_generator, device="cpu")
   spec = mujoco.MjSpec()
   gen.compile(spec)
-  assert gen.terrain_origins.shape == (10, 5, 3)
+  assert gen.terrain_origins.shape == (10, 4, 3)
 
   model = spec.compile()
   data = mujoco.MjData(model)
   mujoco.mj_forward(model, data)
 
-  # Inspect highest difficulty row (row 9 -> difficulty=1.0) across all 5 columns:
-  # col 0: flat, col 1: stairs_up (0.20m), col 2: stairs_down (0.20m),
-  # col 3: gap (0.75m), col 4: platform (0.40m).
+  # Inspect highest difficulty row (row 9 -> difficulty=1.0) across all 4 obstacle columns:
+  # col 0: stairs_up (0.20m), col 1: stairs_down (0.20m),
+  # col 2: gap (0.75m), col 3: platform (0.40m).
   cardinals = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))
 
-  # col 0: flat tile at z=0 in all 4 directions.
-  o_flat = gen.terrain_origins[9, 0]
-  assert o_flat[2] == pytest.approx(0.0, abs=1e-4)
-  for dx, dy in cardinals:
-    assert _raycast_z(model, data, o_flat[0] + 2.0 * dx, o_flat[1] + 2.0 * dy) == pytest.approx(
-      0.0, abs=1e-4
-    )
-
-  # col 1: recessed pyramid stairs ascending outward from center (z=-2.0m) in all 4 directions.
-  o_up = gen.terrain_origins[9, 1]
+  # col 0: recessed pyramid stairs ascending outward from center (z=-2.0m) in all 4 directions.
+  o_up = gen.terrain_origins[9, 0]
   assert o_up[2] == pytest.approx(-2.0, abs=1e-4)
   assert _raycast_z(model, data, o_up[0], o_up[1]) == pytest.approx(-2.0, abs=1e-4)
   for dx, dy in cardinals:
@@ -141,8 +134,8 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
       0.0, abs=1e-4
     )
 
-  # col 2: raised pyramid stairs descending outward from center (z=+2.0m) in all 4 directions.
-  o_down = gen.terrain_origins[9, 2]
+  # col 1: raised pyramid stairs descending outward from center (z=+2.0m) in all 4 directions.
+  o_down = gen.terrain_origins[9, 1]
   assert o_down[2] == pytest.approx(2.0, abs=1e-4)
   assert _raycast_z(model, data, o_down[0], o_down[1]) == pytest.approx(2.0, abs=1e-4)
   for dx, dy in cardinals:
@@ -153,8 +146,8 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
       0.0, abs=1e-4
     )
 
-  # col 3: concentric moat gaps (width=0.75m, recessed pit z=-1.5m) in all 4 directions.
-  o_gap = gen.terrain_origins[9, 3]
+  # col 2: concentric moat gaps (width=0.75m, recessed pit z=-1.5m) in all 4 directions.
+  o_gap = gen.terrain_origins[9, 2]
   assert _raycast_z(model, data, o_gap[0], o_gap[1]) == pytest.approx(0.0, abs=1e-4)
   for dx, dy in cardinals:
     # First gap center at r = 1.0 + 0.375 = 1.375m -> z = -1.5m.
@@ -170,8 +163,8 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
       -1.5, abs=1e-4
     )
 
-  # col 4: concentric raised platform ring (height=0.40m, r in [1.0, 2.5]) in all 4 directions.
-  o_plat = gen.terrain_origins[9, 4]
+  # col 3: concentric raised platform ring (height=0.40m, r in [1.0, 2.5]) in all 4 directions.
+  o_plat = gen.terrain_origins[9, 3]
   assert _raycast_z(model, data, o_plat[0], o_plat[1]) == pytest.approx(0.0, abs=1e-4)
   for dx, dy in cardinals:
     assert _raycast_z(model, data, o_plat[0] + 1.75 * dx, o_plat[1] + 1.75 * dy) == pytest.approx(
@@ -180,3 +173,72 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
     assert _raycast_z(model, data, o_plat[0] + 3.25 * dx, o_plat[1] + 3.25 * dy) == pytest.approx(
       0.0, abs=1e-4
     )
+
+
+def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:
+  from types import SimpleNamespace
+
+  import torch
+  from mjlab.tasks.velocity.mdp import UniformVelocityCommand
+
+  from cref_mjlab.mdp.curriculums import cref_terrain_levels_vel
+
+  class _MockCmd(UniformVelocityCommand):
+    def __init__(self) -> None:
+      self.episode_start_pos_w = torch.zeros(4, 2)
+      self.commanded_displacement_w = torch.tensor(
+        [[12.0, 0.0], [12.0, 0.0], [12.0, 0.0], [0.2, 0.0]]
+      )
+      self.vel_command_b = torch.tensor(
+        [[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.0, 0.0, 0.0]]
+      )
+
+  recorded: dict[str, torch.Tensor] = {}
+
+  def _update_env_origins(env_ids, move_up, move_down):
+    recorded["move_up"] = move_up.clone()
+    recorded["move_down"] = move_down.clone()
+
+  # Env 0: walked 3.5 m (past 3.0 m promotion cap) -> promote.
+  # Env 1: walked 2.5 m (between 2.0 m demote cap and 3.0 m promote cap) -> stay (no demotion!).
+  # Env 2: walked 1.2 m (< 2.0 m demote cap) -> demote.
+  # Env 3: standing (cmd_dist=0.2 < 1.0) -> neither promote nor demote (0.0 < 0.1 -> demote False if dist=0.5).
+  root_pos = torch.tensor(
+    [[3.5, 0.0, 0.8], [2.5, 0.0, 0.8], [1.2, 0.0, 0.8], [0.5, 0.0, 0.8]]
+  )
+  mock_terrain = SimpleNamespace(
+    cfg=SimpleNamespace(
+      terrain_generator=SimpleNamespace(
+        size=(9.0, 9.0),
+        sub_terrains={"stairs_up": None, "stairs_down": None, "gap": None, "platform": None},
+      )
+    ),
+    terrain_levels=torch.tensor([1, 1, 1, 1]),
+    terrain_types=torch.tensor([0, 1, 2, 3]),
+    terrain_origins=torch.zeros(10, 4, 3),
+    update_env_origins=_update_env_origins,
+  )
+  cmd = _MockCmd()
+  mock_env = SimpleNamespace(
+    common_step_counter=100,
+    max_episode_length_s=20.0,
+    step_dt=0.02,
+    episode_length_buf=torch.full((4,), 1000),
+    scene=SimpleNamespace(
+      terrain=mock_terrain,
+      __getitem__=lambda self, k: SimpleNamespace(data=SimpleNamespace(root_link_pos_w=root_pos)),
+    ),
+    command_manager=SimpleNamespace(get_term=lambda name: cmd),
+  )
+  # Allow subscripting env.scene["robot"]
+  class _Scene:
+    terrain = mock_terrain
+    def __getitem__(self, key):
+      assert key == "robot"
+      return SimpleNamespace(data=SimpleNamespace(root_link_pos_w=root_pos))
+
+  mock_env.scene = _Scene()
+  metrics = cref_terrain_levels_vel(mock_env, torch.arange(4))  # type: ignore[arg-type]
+  assert torch.equal(recorded["move_up"], torch.tensor([True, False, False, False]))
+  assert torch.equal(recorded["move_down"], torch.tensor([False, False, True, False]))
+  assert {"mean", "max", "stairs_up", "stairs_down", "gap", "platform"} == set(metrics.keys())

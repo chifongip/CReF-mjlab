@@ -91,9 +91,67 @@ def test_command_conditioned_forward_gating() -> None:
 
 
 def test_touchdown_exponential_formula_matches_eq23() -> None:
-  d_xz = 0.05
-  s_xz = 0.05
+  d_xz = 0.12
+  s_xz = 0.12
   assert math.exp(-d_xz / s_xz) == pytest.approx(math.exp(-1.0))
+
+
+def test_foothold_contact_filt_and_standing_gate() -> None:
+  term = _make_mock_foothold_term(debug_vis=False)
+  assert term.s_xz == pytest.approx(0.12)
+  assert term.min_cmd_speed == pytest.approx(0.1)
+
+  # Pre-populate a valid candidate directly under left foot at (0.0, 0.20, 0.10).
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
+  term._cand_valid[0, 0, 0] = True
+
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]])
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]])
+  cmd = torch.tensor([[0.0, 0.0, 0.0]])  # standing
+  mock_env = SimpleNamespace(
+    scene={
+      "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=planted)),
+      "foot_pointcloud": SimpleNamespace(
+        data=SimpleNamespace(
+          hit_pos_w=torch.zeros(1, 2 * 75, 3),
+          distances=torch.full((1, 2 * 75), -1.0),
+          frame_pos_w=torch.zeros(1, 2, 3),
+          frame_quat_w=torch.tensor([[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]]),
+        )
+      ),
+    },
+    command_manager=SimpleNamespace(get_command=lambda name: cmd),
+  )
+
+  # Initial planted step establishes contact.
+  term(mock_env)  # type: ignore[arg-type]
+  assert term._prev_contact[0, 0].item() is True
+
+  # 1-step drop must NOT trigger liftoff (contact_filt stays True -> candidates untouched).
+  mock_env.scene["feet_ground_contact"].data.force = left_air
+  term(mock_env)  # type: ignore[arg-type]
+  assert term._prev_contact[0, 0].item() is True
+  assert term._cand_valid[0, 0, 0].item() is True
+
+  # 2nd consecutive air step confirms liftoff; then touchdown under standing cmd scores 0.
+  term(mock_env)  # type: ignore[arg-type]
+  assert term._prev_contact[0, 0].item() is False
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
+  term._cand_valid[0, 0, 0] = True
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  rew_stand = term(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(rew_stand, torch.zeros(1))
+
+  # Repeat confirmed swing under moving cmd -> scores exp(0) = 1.0 on touchdown.
+  cmd[0, 0] = 0.5
+  mock_env.scene["feet_ground_contact"].data.force = left_air
+  term(mock_env)  # type: ignore[arg-type]
+  term(mock_env)  # type: ignore[arg-type]
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
+  term._cand_valid[0, 0, 0] = True
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  rew_move = term(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(rew_move, torch.ones(1), atol=1e-5)
 
 
 def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None:
@@ -317,8 +375,11 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   env.sim.forward()
   env.sim.sense()
   fh_term = env.reward_manager.get_term_cfg("foothold_placement").func
-  rew_lo = fh_term(env)
-  assert torch.allclose(rew_lo, torch.zeros_like(rew_lo))
+  # 2-step OR contact_filt requires two consecutive unloaded calls to confirm liftoff.
+  rew_lo_1 = fh_term(env)
+  rew_lo_2 = fh_term(env)
+  assert torch.allclose(rew_lo_1, torch.zeros_like(rew_lo_1))
+  assert torch.allclose(rew_lo_2, torch.zeros_like(rew_lo_2))
   assert fh_term._cand_valid.any(), "Liftoff failed to find valid foothold candidates"
 
   # Land forward onto the candidate tread (+0.22 m forward, +0.20 m tread elevation) and settle contact.

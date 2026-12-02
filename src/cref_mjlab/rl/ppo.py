@@ -20,11 +20,13 @@ class CReFPPO(PPO):
     *args,
     vel_estimator_loss_coef: float = 1.0,
     vel_obs_key: str = "priv_base_lin_vel",
+    min_learning_rate: float = 5e-5,
     **kwargs,
   ) -> None:
     super().__init__(*args, **kwargs)
     self.vel_estimator_loss_coef = float(vel_estimator_loss_coef)
     self.vel_obs_key = vel_obs_key
+    self.min_learning_rate = float(min_learning_rate)
     self._device_type = torch.device(self.device).type
 
     # Dynamic deduplicated/masked Conv2d batch sizes vary slightly every mini-batch due to
@@ -122,7 +124,7 @@ class CReFPPO(PPO):
             kl_mean /= self.gpu_world_size
           if self.gpu_global_rank == 0:
             if kl_mean > self.desired_kl * 2.0:
-              self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+              self.learning_rate = max(self.min_learning_rate, self.learning_rate / 1.5)
             elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
               self.learning_rate = min(1e-2, self.learning_rate * 1.5)
           if self.is_multi_gpu:

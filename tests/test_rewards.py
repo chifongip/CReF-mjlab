@@ -75,10 +75,12 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
       [[0.0, 0.0, 0.25], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
     ]
   )
+  cmd_buf = torch.tensor([[0.5, 0.0, 0.0], [0.0, 0.0, 0.0]])
   mock_env = SimpleNamespace(
     num_envs=2,
     step_dt=0.02,
     device="cpu",
+    command_manager=SimpleNamespace(get_command=lambda name: cmd_buf),
     scene={
       "robot": _MockAsset(vel_w),
       "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=force)),
@@ -134,21 +136,37 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   # Sustained contact at vz=0 -> 0.
   assert torch.allclose(iv_term(mock_env), torch.zeros(2))
 
-  # Force-filtered FeetAirTimeReward ignores sub-1 N micro-contact chatter.
-  at_cfg = SimpleNamespace(params={"sensor_name": "feet_ground_contact", "threshold_s": 0.5, "force_threshold": 1.0})
-  at_term = FeetAirTimeReward(at_cfg, mock_env)  # type: ignore[arg-type]
-  # Step 0: both planted.
-  assert torch.allclose(at_term(mock_env), torch.zeros(2))
-  # Steps 1..5: foot 0 in air with 0.3 N chatter (< 1.0 N threshold) -> accumulates 5 * 0.02 = 0.10 s.
-  mock_env.scene["feet_ground_contact"].data.force = torch.tensor(
-    [[[0.0, 0.0, -0.3], [0.0, 0.0, -200.0]], [[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]]
+  # Contact-filtered FeetAirTimeReward ignores sub-1 N chatter, 1-step drops, and standing cmds.
+  at_cfg = SimpleNamespace(
+    params={
+      "sensor_name": "feet_ground_contact",
+      "command_name": "twist",
+      "u_s": 0.1,
+      "threshold_s": 0.5,
+      "force_threshold": 1.0,
+    }
   )
-  for _ in range(5):
-    assert torch.allclose(at_term(mock_env), torch.zeros(2))
-  # Step 6: foot 0 lands with -200 N -> (0.5 - 0.10) = 0.40 on env 0.
-  mock_env.scene["feet_ground_contact"].data.force = torch.tensor(
+  at_term = FeetAirTimeReward(at_cfg, mock_env)  # type: ignore[arg-type]
+  planted = torch.tensor(
     [[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]], [[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]]
   )
+  foot0_air = torch.tensor(
+    [[[0.0, 0.0, -0.3], [0.0, 0.0, -200.0]], [[0.0, 0.0, -0.3], [0.0, 0.0, -200.0]]]
+  )
+  # Step 0: both planted.
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  # 1-step contact drop followed immediately by planted -> ignored by 2-step contact_filt.
+  mock_env.scene["feet_ground_contact"].data.force = foot0_air
+  assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  # 5 consecutive steps with foot 0 in air (0.3 N chatter < 1 N) -> 0.10 s compensated air time.
+  mock_env.scene["feet_ground_contact"].data.force = foot0_air
+  for _ in range(5):
+    assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  # Touchdown: env 0 (moving, vx=0.5) gets (0.5 - 0.10) = 0.40; env 1 (standing) gated to 0.0.
+  mock_env.scene["feet_ground_contact"].data.force = planted
   assert torch.allclose(at_term(mock_env), torch.tensor([0.40, 0.0]), atol=1e-6)
 
   # Restore vel_w & force for FootImpactAccReward check.

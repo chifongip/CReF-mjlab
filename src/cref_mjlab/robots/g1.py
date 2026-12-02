@@ -44,14 +44,14 @@ TARGET_FEET_Y_DISTANCE: float = 0.24
 # spheres at x in {-0.05, 0.12}, y in {-0.03, 0.03}, z = -0.03.
 FOOT_CENTER_OFFSET: tuple[float, float, float] = (0.035, 0.0, -0.03)
 
-# Waist-mounted cam_front_depth from RPL-mjlab/assets/sim2sim/g1_29dof_freebase.xml:
-# <camera name="cam_front_depth" pos="0.15 0.06 0.02" euler="0 -0.2618 -1.57" fovy="69.00" />
+# Forward-facing torso depth camera at 50 deg downward pitch (CReF Sec. III.A):
+# optical axis (-Z_cam) = [cos(50 deg), 0, -sin(50 deg)] = [0.642788, 0.0, -0.766044].
 CAM_FRONT_DEPTH_POS: tuple[float, float, float] = (0.15, 0.06, 0.02)
 CAM_FRONT_DEPTH_QUAT: tuple[float, float, float, float] = (
-  0.701336,
-  0.092259,
-  -0.092333,
-  -0.700778,
+  0.664463,
+  0.241845,
+  -0.241845,
+  -0.664463,
 )
 CAM_FRONT_DEPTH_FOVY: float = 69.0
 

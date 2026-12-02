@@ -62,6 +62,9 @@ def make_eval_env_and_actor(
 
   if forward_vx is not None and "twist" in env_cfg.commands:
     cmd_cfg = cast(UniformVelocityCommandCfg, env_cfg.commands["twist"])
+    cmd_cfg.heading_command = False
+    cmd_cfg.rel_heading_envs = 0.0
+    cmd_cfg.ranges.heading = None
     cmd_cfg.ranges.lin_vel_x = (forward_vx, forward_vx)
     cmd_cfg.ranges.lin_vel_y = (0.0, 0.0)
     cmd_cfg.ranges.ang_vel_z = (0.0, 0.0)

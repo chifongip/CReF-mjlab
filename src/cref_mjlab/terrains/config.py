@@ -8,7 +8,6 @@ from cref_mjlab.terrains.gap import CReFConcentricGapTerrainCfg, CReFGapTerrainC
 from cref_mjlab.terrains.platform import (
   CReFConcentricPlatformTerrainCfg,
   CReFPlatformTerrainCfg,
-  CReFSquareFlatTerrainCfg,
 )
 from cref_mjlab.terrains.stairs import (
   TILE_SIZE,
@@ -40,11 +39,12 @@ EVAL_TERRAIN_SPECS: dict[str, dict[str, dict[str, float]]] = {
 
 
 def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
-  """Create omni-directional curriculum terrain grid matching RPL-mjlab & CReF Fig. 3.
+  """Create omni-directional obstacle curriculum terrain grid matching RPL-mjlab & CReF Fig. 3.
 
   Uses 8 m x 8 m active square tiles with 1 m flat connectors (9 m x 9 m pitch)
-  and a central 2 m x 2 m spawn platform across 10 continuous difficulty rows so
-  turning in any direction still requires traversing the obstacle.
+  and a central 2 m x 2 m spawn platform across 10 continuous difficulty rows and
+  4 equal obstacle columns (no dedicated flat column) so turning in any direction
+  still requires traversing the obstacle.
   """
   pitch = TILE_SIZE + TILE_SPACING
   generator_cfg = TerrainGeneratorCfg(
@@ -54,30 +54,29 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
     border_width=2.0,
     border_height=1.0,
     num_rows=10,
-    num_cols=5,
+    num_cols=4,
     color_scheme="height",
     sub_terrains={
-      "flat": CReFSquareFlatTerrainCfg(proportion=0.15),
       "stairs_up": CReFPyramidStairsTerrainCfg(
-        proportion=0.20,
+        proportion=0.25,
         direction="up",
         riser_height_range=(0.04, 0.20),
         tread_depth=0.30,
       ),
       "stairs_down": CReFPyramidStairsTerrainCfg(
-        proportion=0.20,
+        proportion=0.25,
         direction="down",
         riser_height_range=(0.04, 0.20),
         tread_depth=0.30,
       ),
       "gap": CReFConcentricGapTerrainCfg(
-        proportion=0.225,
+        proportion=0.25,
         gap_width_range=(0.10, 0.75),
         num_gaps=2,
         landing_width=1.2,
       ),
       "platform": CReFConcentricPlatformTerrainCfg(
-        proportion=0.225,
+        proportion=0.25,
         platform_height_range=(0.05, 0.40),
         ring_width=1.5,
       ),

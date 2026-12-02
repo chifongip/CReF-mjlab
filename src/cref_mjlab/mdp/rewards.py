@@ -276,27 +276,30 @@ def action_smoothness_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 class FeetAirTimeReward(ManagerTermBase):
-  """Force-filtered air-time shaping at touchdown: sum_f I_first^f * (0.5 - T_air^f) (Table I).
+  """Contact-filtered air-time shaping at touchdown: sum_f I_first^f * (0.5 - T_air^f) (Table I).
 
-  Tracks aerial duration using ``|F_z| > force_threshold`` instead of raw ``found > 0``
-  contact presence so micro-contact chatter does not prematurely reset swing air time.
+  Applies a 2-step OR contact filter (``contact | prev_contact`` on ``|F_z| > force_threshold``,
+  matching ``legged_gym`` / ``RPL-mjlab``) so 1-step contact chatter does not prematurely reset
+  swing air time, and gates touchdown evaluation to moving commands (``||u_cmd|| >= u_s``).
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
     super().__init__(env)
     params = cfg.params
     self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.command_name: str | None = params.get("command_name", "twist")
+    self.u_s: float = float(params.get("u_s", 0.1))
     self.threshold_s: float = float(params.get("threshold_s", 0.5))
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
     self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
-    self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._has_prev = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
     self._air_time[env_ids] = 0.0
-    self._prev_contact[env_ids] = False
+    self._prev_raw_contact[env_ids] = False
     self._has_prev[env_ids] = False
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
@@ -304,18 +307,20 @@ class FeetAirTimeReward(ManagerTermBase):
     sensor: ContactSensor = env.scene[self.sensor_name]
     force = sensor.data.force
     assert force is not None
-    in_contact = foot_vertical_contact_mask(force, self.force_threshold)
-    first_contact = (
-      (~self._prev_contact)
-      & in_contact
-      & self._has_prev.unsqueeze(-1)
-      & (self._air_time > 0.0)
-    )
+    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    contact_filt = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
+
+    first_contact = (self._air_time > 0.0) & contact_filt & self._has_prev.unsqueeze(-1)
+    # Increment air time before touchdown scoring so the 1-step contact_filt delay is compensated.
+    self._air_time = self._air_time + env.step_dt
     val = torch.sum((self.threshold_s - self._air_time) * first_contact.float(), dim=-1)
-    self._air_time = torch.where(
-      in_contact, torch.zeros_like(self._air_time), self._air_time + env.step_dt
-    )
-    self._prev_contact.copy_(in_contact)
+    if self.command_name is not None:
+      cmd = env.command_manager.get_command(self.command_name)
+      assert cmd is not None
+      is_moving = (torch.norm(cmd, dim=-1) >= self.u_s).float()
+      val = val * is_moving
+    self._air_time = torch.where(contact_filt, torch.zeros_like(self._air_time), self._air_time)
     self._has_prev.fill_(True)
     return val
 

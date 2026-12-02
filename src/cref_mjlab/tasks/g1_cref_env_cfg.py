@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.envs.mdp import dr
@@ -50,7 +52,7 @@ from cref_mjlab.mdp import (
   torso_orientation_exp,
 )
 from cref_mjlab.mdp.commands import make_cref_command_cfg
-from cref_mjlab.mdp.curriculums import terrain_levels_vel
+from cref_mjlab.mdp.curriculums import cref_terrain_levels_vel
 from cref_mjlab.mdp.terminations import (
   bad_orientation,
   out_of_terrain_bounds,
@@ -261,6 +263,8 @@ def make_g1_cref_env_cfg(
       weight=-2.5,
       params={
         "sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+        "u_s": 0.1,
         "threshold_s": 0.5,
         "force_threshold": 1.0,
       },
@@ -311,6 +315,8 @@ def make_g1_cref_env_cfg(
         "ray_sensor_name": "foot_pointcloud",
         "contact_sensor_name": "feet_ground_contact",
         "command_name": "twist",
+        "s_xz": 0.12,
+        "min_cmd_speed": 0.1,
         "debug_vis": False,
       },
     )
@@ -320,7 +326,12 @@ def make_g1_cref_env_cfg(
       func=envs_mdp.reset_root_state_uniform,
       mode="reset",
       params={
-        "pose_range": {"x": (-0.2, 0.2), "y": (-0.2, 0.2), "z": (0.0, 0.02), "yaw": (-0.3, 0.3)},
+        "pose_range": {
+          "x": (-0.6, 0.6),
+          "y": (-0.6, 0.6),
+          "z": (0.0, 0.02),
+          "yaw": (-math.pi, math.pi),
+        },
         "velocity_range": {},
       },
     ),
@@ -388,7 +399,7 @@ def make_g1_cref_env_cfg(
 
   curriculum = {
     "terrain_levels": CurriculumTermCfg(
-      func=terrain_levels_vel,
+      func=cref_terrain_levels_vel,
       params={"command_name": "twist"},
     ),
   }
@@ -450,6 +461,6 @@ def make_g1_cref_env_cfg(
     if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
       cfg.scene.terrain.terrain_generator.curriculum = False
       cfg.scene.terrain.terrain_generator.num_rows = 4
-      cfg.scene.terrain.terrain_generator.num_cols = 5
+      cfg.scene.terrain.terrain_generator.num_cols = 4
 
   return cfg

@@ -71,7 +71,7 @@ Primary configuration sources:
 
 | Sensor Name | Type | Attachment / Frame | Configuration |
 | :--- | :--- | :--- | :--- |
-| `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.701336, 0.092259, -0.092333, -0.700778)` | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0, 3)` (terrain group `0` + calibrated analytic robot capsule/sphere self-occlusion in group `3`, matching Section II.D) |
+| `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.664463, 0.241845, -0.241845, -0.664463)` (`50°` downward pitch, Sec. III.A) | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0, 3)` (terrain group `0` + calibrated analytic robot capsule/sphere self-occlusion in group `3`, matching Section II.D) |
 | `terrain_scan` | `RayCastSensorCfg` | `robot/pelvis`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.6, 1.0), resolution=0.1, offset=(0.2, 0.0), z_offset=1.0)` (`17 × 11 = 187` rays), `max_distance=6.0`, terrain only (`group 0`) |
 | `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.035, 0, -0.03)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`) |
 | `feet_ground_contact` | `ContactSensorCfg` | `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain` | `fields=("found", "force")`, `reduce="netforce"` (world frame, vertical ground load via `|F_z|`), `num_slots=1` |
@@ -97,13 +97,15 @@ Configured via `UniformVelocityCommandCfg` (`src/cref_mjlab/mdp/commands.py`):
 
 | Field | Value | Notes |
 | :--- | :--- | :--- |
-| `lin_vel_x` range | `(-0.3, 1.0) m/s` | Asymmetric range favoring forward traversal |
-| `lin_vel_y` range | `(-0.3, 0.3) m/s` | Lateral velocity |
-| `ang_vel_z` range | `(-0.5, 0.5) rad/s` | Yaw rate |
+| `lin_vel_x` range | `(-0.2, 1.0) m/s` | Asymmetric range favoring forward traversal |
+| `lin_vel_y` range | `(-0.2, 0.2) m/s` | Lateral velocity |
+| `ang_vel_z` range | `(-0.5, 0.5) rad/s` | Yaw rate clamp for heading control |
+| `heading` range | `(-pi, pi) rad` | Omni-directional target heading |
 | `resampling_time_range` | `(4.0, 8.0) s` | Resampled within episodes |
 | `rel_standing_envs` | `0.1` | 10% zero-velocity standing environments |
-| `rel_forward_envs` | `0.6` | 60% pure forward commands (`v_x >= 0.3`, `v_y = 0`, `omega_z = 0`) |
-| `heading_command` | `False` | Direct yaw velocity command |
+| `rel_heading_envs` | `1.0` | 100% of moving environments track a closed-loop target heading |
+| `rel_forward_envs` | `0.0` | Disabled so MJLab does not turn off heading lock on forward envs |
+| `heading_command` | `True` | Closed-loop heading control (`heading_control_stiffness = 0.5`) |
 
 ---
 
@@ -127,7 +129,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | 15 controlled lower-body joints |
 | `action_rate` | $\|a_t - a_{t-1}\|^2$ | `-0.01` | First-order action difference |
 | `action_smoothness` | $\|a_t - 2a_{t-1} + a_{t-2}\|^2$ | `-0.01` | Second-order action difference |
-| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f (0.5 - T_{\text{air}}^f)$ | `-2.5` | `FeetAirTimeReward`: target air time `0.5 s`, `|F_z| > 1 N` contact filter |
+| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f (0.5 - T_{\text{air}}^f)$ | `-2.5` | `FeetAirTimeReward`: target air time `0.5 s`, 2-step OR `contact_filt` on `|F_z| > 1 N`, moving-command gate `||u_cmd|| >= 0.1` |
 | `foot_slip` | $\sum_f \mathbb{I}(\|F^f\| > 5) \|v_{xyz}^f\|$ | `-0.2` | 3D foot slip speed during `> 5 N` contact (Table I) |
 | `foot_impact_acc` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|\dot{v}_z^f\| - a_0]_+$ | `-0.5` | $a_0 = 25.0\text{ m/s}^2$ |
 | `foot_impact_vel` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [v_{\text{imp},z}^f - v_0]_+$ | `-1.5` | `FootImpactVelReward`: $v_0 = 0.5\text{ m/s}$, pre-impact $\max(|v_{z,t-1}^f|, |v_{z,t}^f|)$ at touchdown |
@@ -141,7 +143,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 - Forward gating: `local_x >= 0.5 * max(v_x_cmd, 0)` (`forward_gate_time_s = 0.5 s`).
 - Candidate windows: `7 × 3` grid cells (`24 cm × 10 cm` span at `4 cm` stride), `min_points_per_window = 4`.
 - Acceptance thresholds (Eq. 20): roughness `r_th = 0.015 m`, horizontality `eta_th = 0.95`, non-recessed `h_min = z_foot_liftoff - 0.45 m`.
-- Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.05 m`.
+- Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** using 2-step OR `contact_filt` (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.12 m` and moving-command gate `min_cmd_speed = 0.1 m/s`.
 - Playback debug visualization (`debug_vis`): disabled during training (`False`), enabled in `play=True` (`True`, toggleable via Viser's `Debug Viz -> foothold_placement` checkbox); renders liftoff candidate centers (cyan/orange spheres for left/right foot, muted in stance) and highlights the swinging foot's nearest $x$-$z$ candidate with a green sphere, yaw-aligned support patch box, and foot-to-candidate arrow.
 
 ---
@@ -149,16 +151,15 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 ## 8. Terrains & Curriculums
 
 ### Training Terrain Grid (`make_cref_train_terrain_cfg`)
-- Omni-directional curriculum grid matching `RPL-mjlab` & CReF Fig. 3: **10 difficulty rows × 5 terrain columns**, `8.0 m × 8.0 m` active square tiles + `1.0 m` flat connectors (`9.0 m × 9.0 m` pitch), outer border `2.0 m`, `max_init_terrain_level = 2`.
-- Robot spawns at the tile center `(4.0, 4.0, center_z)` on a `2.0 m × 2.0 m` central platform so turning in any direction still requires traversing the terrain.
+- Omni-directional obstacle curriculum grid matching `RPL-mjlab` & CReF Fig. 3: **10 difficulty rows × 4 obstacle columns** (no dedicated flat column), `8.0 m × 8.0 m` active square tiles + `1.0 m` flat connectors (`9.0 m × 9.0 m` pitch), outer border `2.0 m`, `max_init_terrain_level = 2`.
+- Robot spawns at the tile center `(4.0, 4.0, center_z)` on a `2.0 m × 2.0 m` central platform (`reset_base` uniform `x, y ∈ [-0.6, 0.6] m`, `yaw ∈ [-π, π]`) so turning in any direction requires traversing the terrain.
 
 | Terrain Type | Proportion | Parameter Range (Difficulty `0.0 -> 1.0`) | Geometry Details |
 | :--- | :---: | :--- | :--- |
-| `flat` (`CReFSquareFlatTerrainCfg`) | `0.15` | Flat `z = 0.0` | `8 m × 8 m` flat tile + `1 m` connectors |
-| `stairs_up` (`CReFPyramidStairsTerrainCfg`) | `0.20` | `riser ∈ [0.04, 0.20] m`, `tread = 0.30 m` | 4-sided recessed pyramid stairs ascending outward (10 steps) |
-| `stairs_down` (`CReFPyramidStairsTerrainCfg`) | `0.20` | `riser ∈ [0.04, 0.20] m`, `tread = 0.30 m` | 4-sided raised pyramid stairs descending outward (10 steps) |
-| `gap` (`CReFConcentricGapTerrainCfg`) | `0.225` | `width ∈ [0.10, 0.75] m` | 2 concentric square moat gaps (`1.2 m` landing ring, pit at `z = -1.5 m`) |
-| `platform` (`CReFConcentricPlatformTerrainCfg`) | `0.225` | `height ∈ [0.05, 0.40] m` | Concentric `1.5 m`-wide raised square ring (step-up + step-down in all directions) |
+| `stairs_up` (`CReFPyramidStairsTerrainCfg`) | `0.25` | `riser ∈ [0.04, 0.20] m`, `tread = 0.30 m` | 4-sided recessed pyramid stairs ascending outward (10 steps) |
+| `stairs_down` (`CReFPyramidStairsTerrainCfg`) | `0.25` | `riser ∈ [0.04, 0.20] m`, `tread = 0.30 m` | 4-sided raised pyramid stairs descending outward (10 steps) |
+| `gap` (`CReFConcentricGapTerrainCfg`) | `0.25` | `width ∈ [0.10, 0.75] m` | 2 concentric square moat gaps (`1.2 m` landing ring, pit at `z = -1.5 m`) |
+| `platform` (`CReFConcentricPlatformTerrainCfg`) | `0.25` | `height ∈ [0.05, 0.40] m` | Concentric `1.5 m`-wide raised square ring (step-up + step-down in all directions) |
 
 ### Evaluation Terrain Suite (`make_cref_eval_terrain_cfg`, Table II)
 - Linear `14.0 m × 4.0 m` evaluation tracks (`CReFStairsTerrainCfg`, `CReFGapTerrainCfg`, `CReFPlatformTerrainCfg`):
@@ -167,9 +168,9 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
   - `platform`: Easy `20 cm`, Medium `30 cm`, Hard `40 cm`, OOD `43 cm`.
 
 ### Curriculum (`terrain_levels`)
-- Uses `mjlab.tasks.velocity.mdp.terrain_levels_vel(command_name="twist")`:
-  - Promotes (`+1` difficulty row) when walked distance from tile center exceeds `min(0.8 * commanded_distance, 4.5 m)` (with `commanded_distance >= 1.0 m`).
-  - Demotes (`-1` row) when walked distance is `< 0.5 * commanded_distance`.
+- Uses `cref_mjlab.mdp.curriculums.cref_terrain_levels_vel(command_name="twist")`:
+  - Promotes (`+1` difficulty row) when walked distance from episode start exceeds `min(0.8 * commanded_distance, 3.0 m)` (with `commanded_distance >= 1.0 m`), aligned with `RPL-mjlab`'s reachable promotion distance on `8 m` tiles.
+  - Demotes (`-1` row) when walked distance is `< min(0.5 * commanded_distance, 2.0 m)` and not promoted, preventing spurious demotions after traversing an obstacle over `20 s` episodes.
 
 ---
 
@@ -177,7 +178,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 
 | Event Name | Mode | Function | Parameters |
 | :--- | :--- | :--- | :--- |
-| `reset_base` | `reset` | `reset_root_state_uniform` | `x, y ∈ [-0.2, 0.2] m`, `z ∈ [0.0, 0.02] m`, `yaw ∈ [-0.3, 0.3] rad` |
+| `reset_base` | `reset` | `reset_root_state_uniform` | `x, y ∈ [-0.6, 0.6] m`, `z ∈ [0.0, 0.02] m`, `yaw ∈ [-pi, pi] rad` |
 | `reset_robot_joints` | `reset` | `reset_joints_by_offset` | `position_range = (-0.05, 0.05) rad`, `velocity_range = (0.0, 0.0)` |
 | `push_robot` | `interval` (`5.0–10.0 s`) | `push_by_setting_velocity` | `v_x, v_y ∈ [-0.4, 0.4] m/s`, `v_z ∈ [-0.2, 0.2] m/s`, `roll, pitch ∈ [-0.3, 0.3] rad/s`, `yaw ∈ [-0.4, 0.4] rad/s` |
 | `foot_friction` | `startup` | `dr.geom_friction` | `r"^(left\|right)_foot_collision_\d+$"`, `operation="abs"`, `ranges=(0.4, 1.2)`, `shared_random=True` |
@@ -203,7 +204,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 ### Play / Evaluation Overrides (`play=True`)
 - `scene.num_envs = 1` (overridable via `uv run play ... --num-envs N`), `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`, and `rewards["foothold_placement"].params["debug_vis"] = True` (when `foothold_placement` is active).
 - Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`; prepends `randomize_terrain` (`mode="reset"`) ahead of `reset_base` for interactive playback (popped automatically by `cref_mjlab.rl.eval_utils.make_eval_env_and_actor` for deterministic benchmark runs).
-- Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 5`.
+- Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 4`.
 - **Viewer (`ViewerConfig`)**: Tracks `robot/torso_link` (`origin_type = ASSET_BODY`, `entity_name = "robot"`, `body_name = "torso_link"`, `distance = 3.0`, `elevation = -5.0`, `azimuth = 90.0`) with `reward_bar_max_terms = 25` so all 23 reward terms display in Viser.
 - **Checkpoints & Playback (`CReFOnPolicyRunner`, `CReFRunnerCfg`)**:
   - All five tasks write under `experiment_name = "cref_g1"` with variant-scoped `load_run = ".*_{run_name}$"` so `--checkpoint-file latest` and `--agent.resume True` stay isolated per task variant.
@@ -222,4 +223,4 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
   - Recurrent Fusion: `GRU(128, 256) → Linear(256, 128)` + Highway Gate `Linear(256, 128) + Sigmoid`.
   - Policy Head: MLP `[256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
 - **Asymmetric Critic (`MLPModel`)**: `[512, 256, 128] → 1` (ELU) on `244`-d `critic` observation (`obs_normalization = True`; actor `proprio` also uses `obs_normalization = True`, while `depth` remains `raw / d_max - 0.5`).
-- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, BF16 mixed precision (`use_mixed_precision = True` for the actor visual/multimodal/recurrent backbone, with `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses computed strictly in FP32; overridable via CLI), fused CUDA Adam, exact temporal depth/KV frame deduplication, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.01`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.
+- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, BF16 mixed precision (`use_mixed_precision = True` for the actor visual/multimodal/recurrent backbone, with `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses computed strictly in FP32; overridable via CLI), fused CUDA Adam, exact temporal depth/KV frame deduplication, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.01`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.

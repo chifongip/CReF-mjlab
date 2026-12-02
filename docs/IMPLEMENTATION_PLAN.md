@@ -5,7 +5,7 @@
 Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoid Locomotion** (`docs/2603.29452v1.pdf`, arXiv:2603.29452v1) inside `CReF-mjlab` using:
 - Local editable `mjlab` (`../mjlab`, v1.6.0, `mujoco-warp~=4.0.1`, `rsl-rl-lib==5.5.2`) managed in a dedicated `uv` virtual environment.
 - **Unitree G1 (29-DoF model, 15-DoF lower-body policy control)** assets copied locally into `CReF-mjlab/src/cref_mjlab/assets/robots/g1/` from `RPL-mjlab/src/rpl_mjlab/assets/robots/g1/` and `RPL-mjlab/src/rpl_mjlab/robots/g1/g1_model.json` (SHA-256 verified), using G1's native hardware and kinematic parameters directly. The policy controls the 15 lower-body DoFs (`lower_body_joint_names`: 12 leg + 3 waist joints), while the 14 upper-body arm joints (`upper_body_joint_names`) are held at their nominal standing pose via physics-rate PD control.
-- Official `mjlab` sensors (`CameraSensor`, `RayCastSensor`, `ContactSensor`), using the waist-mounted `cam_front_depth` camera (`parent_body="robot/torso_link"`, `pos=(0.15, 0.06, 0.02)`, `euler=(0, -0.2618, -1.57)`, `fovy=69.00`) from `RPL-mjlab/src/rpl_mjlab/assets/sim2sim/g1_29dof_freebase.xml`.
+- Official `mjlab` sensors (`CameraSensor`, `RayCastSensor`, `ContactSensor`), using `cam_front_depth` mounted on `robot/torso_link` at `pos=(0.15, 0.06, 0.02)`, `fovy=69.00°`, pitched **`50°` downward** (`quat=(0.664463, 0.241845, -0.241845, -0.664463)`, matching CReF Sec. III.A).
 - Local development and bounded empirical smoke tests on the local RTX 4090 Laptop GPU (16 GB VRAM), structured cleanly for full-scale training (`num_envs=4096`, `20,000` iterations) on a remote GPU server.
 
 ---
@@ -39,7 +39,7 @@ Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoi
 | `Base height` target $h^*$ | `0.55 m` | **`0.75 m`** (`pelvis_z - ankle_roll_z`) | Fixed G1 target base height above supporting feet |
 | `Feet y distance` target $d_y^*$ | `0.27 m` | **`0.24 m`** (`|y_left - y_right|`) | Fixed G1 target lateral foot spacing |
 | Foot Geometric Center | X2 foot center | `(+0.035, 0.0, -0.03)` in `ankle_roll_link` frame | Center of G1's 4 contact spheres (`x ∈ [-0.05, 0.12]`, `y ∈ [-0.03, 0.03]`, `z = -0.03`) |
-| Depth Camera Mount | D435i at $50^\circ$ pitch | **`cam_front_depth`** on `torso_link`: `pos=(0.15, 0.06, 0.02)`, `euler=(0, -0.2618, -1.57)` $\to$ `quat=(0.701336, 0.092259, -0.092333, -0.700778)`, `fovy=69.00°` | Matches `g1_29dof_freebase.xml` line 249 (optical axis `-Z = [0.2588, 0.0, -0.9659]`) |
+| Depth Camera Mount | D435i at $50^\circ$ pitch | **`cam_front_depth`** on `torso_link`: `pos=(0.15, 0.06, 0.02)`, **`50°` downward pitch** `quat=(0.664463, 0.241845, -0.241845, -0.664463)`, `fovy=69.00°` | Matches CReF Sec. III.A (`50°` downward optical axis `-Z = [0.6428, 0.0, -0.7660]`) |
 
 ### 2.3 Baseline Design Decisions — Finalized
 
@@ -57,15 +57,15 @@ Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoi
    - **Recurrent Fusion**: 1-layer `GRU(128, 256)` $\to W_h \in \mathbb{R}^{128 \times 256} \to z_t^{\text{rec}} \in \mathbb{R}^{128}$; Highway Gate `Linear(256, 128) + Sigmoid` $\to \beta_t \in (0, 1)^{128}$.
    - **Policy Head**: MLP `128 → 256 → 128 → 15` (ELU) + learnable diagonal `GaussianDistribution(init_std=1.0)`.
    - **Asymmetric Critic**: MLP `[512, 256, 128] → 1` (ELU) taking $s_t = [o_t^p, v_t, m_t]$ (`54 + 3 + 187 = 244`), where $m_t$ is a yaw-aligned `1.6 m × 1.0 m` (`0.1 m` spacing = `187` points) elevation grid via `RayCastSensor`.
-   - **PPO Hyperparameters** (standard RSL-RL): `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `learning_rate = 1e-3` (adaptive, `desired_kl = 0.01`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `max_grad_norm = 1.0`.
+   - **PPO Hyperparameters** (standard RSL-RL): `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `learning_rate = 1e-3` (adaptive, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.01`, `value_loss_coef = 1.0`, `max_grad_norm = 1.0`.
 3. **Reward, Foothold & Depth Scalar Thresholds** (baseline defaults):
    - Depth sensor: `d_max = 3.0 m`, `near_clip = 0.1 m` (with `mujoco_warp` miss `0.0` remapped to `d_max`).
    - Velocity tracking & standing: $\sigma_v = 0.25$, $\sigma_\omega = 0.25$, $v_s = 0.2\text{ m/s}$, $u_s = 0.1\text{ m/s}$.
    - Foot impact: $a_0 = 25.0\text{ m/s}^2$, $v_0 = 0.5\text{ m/s}$ (applied during contact, with `FootImpactVelReward` evaluating pre-impact $\max(|v_{z,t-1}^f|, |v_{z,t}^f|)$ at touchdown).
    - G1 torso stability (adapted from `RPL-mjlab`): `torso_orientation` (`weight=1.0`, $\sigma=0.05$) and `torso_ang_vel_xy` (`weight=-0.2`) to stabilize the 3-DoF waist and torso-mounted `cam_front_depth` without locking waist roll/pitch balance assistance.
    - Observation normalization & scales: `obs_normalization=True` on actor `proprio` and critic, with standard `RPL-mjlab` scales (`base_ang_vel=0.25`, `joint_vel=0.05`, `terrain_height_scan=1.0`; `priv_base_lin_vel` unscaled).
-   - Training terrains: `RPL-mjlab`-style `8 m × 8 m` (+ `1 m` connector) omni-directional square tiles (`flat`, `stairs_up`, `stairs_down`, concentric `gap`, concentric `platform`) across 10 continuous curriculum rows (`max_init_terrain_level=2`), preserving Table II/III linear evaluation tracks.
-   - Foothold placement: window `24 cm × 10 cm`, stride `4 cm` (from paper); $r_{\text{th}} = 0.015\text{ m}$, $\eta_{\text{th}} = 0.95$, $h_{\min} = z_{\text{foot,liftoff}} - 0.45\text{ m}$, $s_{xz} = 0.05\text{ m}$.
+   - Training terrains: `RPL-mjlab`-style `8 m × 8 m` (+ `1 m` connector, `2 m` central spawn pad) omni-directional obstacle-only square tiles (`stairs_up`, `stairs_down`, concentric `gap`, concentric `platform`, 25% each, 4 columns, no flat column) across 10 continuous curriculum rows (`max_init_terrain_level=2`), preserving Table II/III linear evaluation tracks.
+   - Foothold placement: window `24 cm × 10 cm`, stride `4 cm` (from paper); $r_{\text{th}} = 0.015\text{ m}$, $\eta_{\text{th}} = 0.95$, $h_{\min} = z_{\text{foot,liftoff}} - 0.45\text{ m}$, $s_{xz} = 0.12\text{ m}$, 2-step OR `contact_filt`, and moving-command gate `min_cmd_speed = 0.1 m/s`.
 
 ---
 

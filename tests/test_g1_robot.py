@@ -13,6 +13,7 @@ from mjlab.tasks.registry import load_env_cfg
 import cref_mjlab.tasks  # noqa: F401
 from cref_mjlab.robots import (
   ALL_JOINT_NAMES,
+  CAM_FRONT_DEPTH_QUAT,
   G1_MODEL,
   LOWER_BODY_JOINT_NAMES,
   TARGET_BASE_HEIGHT,
@@ -68,6 +69,21 @@ def test_g1_urdf_sha256_and_spec_kinematics() -> None:
       assert model.geom_type[i] != mujoco.mjtGeom.mjGEOM_MESH
     else:
       assert int(model.geom_group[i]) != 0
+
+
+def test_depth_camera_pitch_is_50_deg_downward() -> None:
+  import math
+
+  import numpy as np
+  from scipy.spatial.transform import Rotation
+
+  w, x, y, z = CAM_FRONT_DEPTH_QUAT
+  rot = Rotation.from_quat([x, y, z, w]).as_matrix()
+  look = rot @ np.array([0.0, 0.0, -1.0])
+  expected = np.array([math.cos(math.radians(50.0)), 0.0, -math.sin(math.radians(50.0))])
+  assert np.allclose(look, expected, atol=1e-4)
+  pitch_deg = math.degrees(math.asin(-float(look[2])))
+  assert pitch_deg == pytest.approx(50.0, abs=1e-2)
 
 
 def test_depth_normalization_remaps_misses() -> None:

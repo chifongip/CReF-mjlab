@@ -207,7 +207,8 @@ class FootholdPlacementReward(ManagerTermBase):
     self.r_th: float = float(params.get("r_th", 0.015))
     self.eta_th: float = float(params.get("eta_th", 0.95))
     self.recess_margin: float = float(params.get("recess_margin", 0.45))
-    self.s_xz: float = float(params.get("s_xz", 0.05))
+    self.s_xz: float = float(params.get("s_xz", 0.12))
+    self.min_cmd_speed: float = float(params.get("min_cmd_speed", 0.1))
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))
     self.contact_force_threshold: float = float(
       params.get("contact_force_threshold", 5.0)
@@ -245,6 +246,9 @@ class FootholdPlacementReward(ManagerTermBase):
       )
     self.num_windows = wx * wy
 
+    self._prev_raw_contact = torch.zeros(
+      self.num_envs, 2, dtype=torch.bool, device=self.device
+    )
     self._prev_contact = torch.zeros(
       self.num_envs, 2, dtype=torch.bool, device=self.device
     )
@@ -370,6 +374,7 @@ class FootholdPlacementReward(ManagerTermBase):
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
+    self._prev_raw_contact[env_ids] = False
     self._prev_contact[env_ids] = False
     self._cand_pos_w[env_ids] = 0.0
     self._cand_valid[env_ids] = False
@@ -383,7 +388,11 @@ class FootholdPlacementReward(ManagerTermBase):
     force = contact_sensor.data.force
     assert force is not None
     # force shape: [B, 2, 3] (global frame via reduce="netforce")
-    in_contact = foot_vertical_contact_mask(force, self.contact_force_threshold)
+    # Apply 2-step OR contact filter so 1-step MuJoCo contact drops do not trigger
+    # spurious liftoff candidate refreshes or touchdown rewards.
+    raw_contact = foot_vertical_contact_mask(force, self.contact_force_threshold)
+    in_contact = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
 
     liftoff = self._prev_contact & ~in_contact  # [B, 2]
     touchdown = ~self._prev_contact & in_contact  # [B, 2]
@@ -463,8 +472,13 @@ class FootholdPlacementReward(ManagerTermBase):
 
       min_dist, _ = dist_xz.min(dim=-1)  # [M]
       has_cand = valid.any(dim=-1)
+      cmd = env.command_manager.get_command(self.command_name)
+      assert cmd is not None
+      is_moving = torch.norm(cmd[td_env], dim=-1) >= self.min_cmd_speed
       td_rew = torch.where(
-        has_cand, torch.exp(-min_dist / self.s_xz), torch.zeros_like(min_dist)
+        has_cand & is_moving,
+        torch.exp(-min_dist / self.s_xz),
+        torch.zeros_like(min_dist),
       )
       self.last_touchdown_dist[td_env, td_foot] = torch.where(
         has_cand, min_dist, torch.zeros_like(min_dist)
