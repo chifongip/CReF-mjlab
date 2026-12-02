@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from mjlab.entity import Entity
@@ -16,6 +17,7 @@ from cref_mjlab.mdp.rewards import foot_vertical_contact_mask
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
   from mjlab.managers.reward_manager import RewardTermCfg
+  from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 _EYE3_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
@@ -213,6 +215,7 @@ class FootholdPlacementReward(ManagerTermBase):
     self.window_x_steps: int = int(params.get("window_x_steps", 7))
     self.window_y_steps: int = int(params.get("window_y_steps", 3))
     self.min_points_per_window: int = int(params.get("min_points_per_window", 4))
+    self._debug_vis_enabled: bool = bool(params.get("debug_vis", False))
 
     self.robot: Entity = env.scene["robot"]
     site_ids, site_names = self.robot.find_sites(
@@ -224,6 +227,15 @@ class FootholdPlacementReward(ManagerTermBase):
 
     ray_sensor: RayCastSensor = env.scene[self.ray_sensor_name]
     self.nx, self.ny = self._infer_grid_shape(ray_sensor)
+    dx, dy = self._infer_grid_spacing(ray_sensor)
+    self._patch_half_size = np.array(
+      [
+        max(0.5 * (self.window_x_steps - 1) * dx, 0.02),
+        max(0.5 * (self.window_y_steps - 1) * dy, 0.02),
+        0.003,
+      ],
+      dtype=np.float64,
+    )
     wx = self.nx - self.window_x_steps + 1
     wy = self.ny - self.window_y_steps + 1
     if wx <= 0 or wy <= 0:
@@ -262,6 +274,98 @@ class FootholdPlacementReward(ManagerTermBase):
         f"regular grid ({nx}x{ny})."
       )
     return nx, ny
+
+  @staticmethod
+  def _infer_grid_spacing(ray_sensor: RayCastSensor) -> tuple[float, float]:
+    offsets = ray_sensor._local_offsets  # [N, 3]
+    xs = torch.unique(torch.round(offsets[:, 0] * 1000))
+    ys = torch.unique(torch.round(offsets[:, 1] * 1000))
+    dx = (
+      float((xs[-1] - xs[0]).item()) / (1000.0 * (xs.numel() - 1))
+      if xs.numel() > 1
+      else 0.04
+    )
+    dy = (
+      float((ys[-1] - ys[0]).item()) / (1000.0 * (ys.numel() - 1))
+      if ys.numel() > 1
+      else 0.04
+    )
+    return dx, dy
+
+  def debug_vis(self, visualizer: DebugVisualizer) -> None:
+    """Visualize liftoff-extracted foothold candidates in the active viewer.
+
+    For each visualized environment and foot:
+    - Draws all valid foothold candidate centers as color-coded spheres
+      (left: cyan, right: orange; bright/larger while swinging, muted/smaller in stance).
+    - While a foot is swinging, highlights its nearest candidate in the liftoff-aligned
+      x-z plane (Eq. 22) with a green sphere, a yaw-aligned support patch box, and an
+      arrow from the current foot center to that candidate.
+    """
+    if not self._debug_vis_enabled:
+      return
+
+    swing_colors = (
+      (0.10, 0.85, 0.95, 0.85),  # Left foot (cyan)
+      (1.00, 0.55, 0.10, 0.85),  # Right foot (orange)
+    )
+    stance_colors = (
+      (0.25, 0.45, 0.50, 0.85),  # Left foot grounded (muted teal)
+      (0.55, 0.35, 0.20, 0.85),  # Right foot grounded (muted amber)
+    )
+    best_sphere_color = (0.15, 1.00, 0.25, 0.85)
+    best_patch_color = (0.15, 1.00, 0.25, 0.45)
+    best_arrow_color = (0.15, 1.00, 0.25, 0.85)
+
+    foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
+
+    for env_idx in visualizer.get_env_indices(self.num_envs):
+      for foot_idx in (0, 1):
+        valid = self._cand_valid[env_idx, foot_idx]
+        if not bool(torch.any(valid).item()):
+          continue
+
+        cands = self._cand_pos_w[env_idx, foot_idx][valid].detach().cpu().numpy()
+        swinging = not bool(self._prev_contact[env_idx, foot_idx].item())
+        color = swing_colors[foot_idx] if swinging else stance_colors[foot_idx]
+        radius = 0.014 if swinging else 0.009
+
+        for pt in cands:
+          visualizer.add_sphere(center=pt, radius=radius, color=color)
+
+        if not swinging:
+          continue
+
+        fpos = foot_pos_w[env_idx, foot_idx].detach().cpu().numpy()
+        fwd = self._liftoff_fwd_xy[env_idx, foot_idx].detach().cpu().numpy()
+        fx, fy = float(fwd[0]), float(fwd[1])
+        diff = cands - fpos[None, :]
+        dx = diff[:, 0] * fx + diff[:, 1] * fy
+        dz = diff[:, 2]
+        best_idx = int(np.argmin(dx * dx + dz * dz))
+        best = cands[best_idx]
+
+        visualizer.add_sphere(center=best, radius=0.022, color=best_sphere_color)
+
+        patch_center = best.copy()
+        patch_center[2] += float(self._patch_half_size[2])
+        yaw_mat = np.array(
+          [[fx, -fy, 0.0], [fy, fx, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+        )
+        visualizer.add_box(
+          center=patch_center,
+          size=self._patch_half_size,
+          mat=yaw_mat,
+          color=best_patch_color,
+        )
+
+        if float(np.linalg.norm(best - fpos)) > 1e-3:
+          visualizer.add_arrow(
+            start=fpos,
+            end=best,
+            color=best_arrow_color,
+            width=0.008,
+          )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:

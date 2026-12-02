@@ -142,6 +142,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 - Candidate windows: `7 × 3` grid cells (`24 cm × 10 cm` span at `4 cm` stride), `min_points_per_window = 4`.
 - Acceptance thresholds (Eq. 20): roughness `r_th = 0.015 m`, horizontality `eta_th = 0.95`, non-recessed `h_min = z_foot_liftoff - 0.45 m`.
 - Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.05 m`.
+- Playback debug visualization (`debug_vis`): disabled during training (`False`), enabled in `play=True` (`True`, toggleable via Viser's `Debug Viz -> foothold_placement` checkbox); renders liftoff candidate centers (cyan/orange spheres for left/right foot, muted in stance) and highlights the swinging foot's nearest $x$-$z$ candidate with a green sphere, yaw-aligned support patch box, and foot-to-candidate arrow.
 
 ---
 
@@ -200,7 +201,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 ## 11. Play Overrides & RL / PPO Hyperparameters
 
 ### Play / Evaluation Overrides (`play=True`)
-- `scene.num_envs = 1` (overridable via `uv run play ... --num-envs N`), `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`.
+- `scene.num_envs = 1` (overridable via `uv run play ... --num-envs N`), `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`, and `rewards["foothold_placement"].params["debug_vis"] = True` (when `foothold_placement` is active).
 - Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`; prepends `randomize_terrain` (`mode="reset"`) ahead of `reset_base` for interactive playback (popped automatically by `cref_mjlab.rl.eval_utils.make_eval_env_and_actor` for deterministic benchmark runs).
 - Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 5`.
 - **Viewer (`ViewerConfig`)**: Tracks `robot/torso_link` (`origin_type = ASSET_BODY`, `entity_name = "robot"`, `body_name = "torso_link"`, `distance = 3.0`, `elevation = -5.0`, `azimuth = 90.0`) with `reward_bar_max_terms = 25` so all 23 reward terms display in Viser.

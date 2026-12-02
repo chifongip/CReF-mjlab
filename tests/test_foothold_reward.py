@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
-from cref_mjlab.mdp.foothold import extract_foothold_candidates
+from cref_mjlab.mdp.foothold import FootholdPlacementReward, extract_foothold_candidates
 
 
 def _make_grid(nx: int = 15, ny: int = 5, step: float = 0.04) -> tuple[torch.Tensor, torch.Tensor]:
@@ -149,6 +151,114 @@ def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None
 
   assert torch.equal(cand_valid, ref_valid)
   assert torch.allclose(cand_pos, ref_pos, atol=1e-5)
+
+
+class _RecordingVisualizer:
+  def __init__(self, env_idx: int = 0) -> None:
+    self.env_idx = env_idx
+    self.show_all_envs = False
+    self.spheres: list[tuple[np.ndarray, float, tuple[float, float, float, float]]] = []
+    self.boxes: list[tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float, float, float]]] = []
+    self.arrows: list[tuple[np.ndarray, np.ndarray, tuple[float, float, float, float], float]] = []
+
+  def get_env_indices(self, num_envs: int) -> list[int]:
+    return list(range(num_envs)) if self.show_all_envs else [self.env_idx]
+
+  def add_sphere(self, center, radius, color, label=None) -> None:
+    del label
+    self.spheres.append((np.asarray(center, dtype=np.float64), float(radius), color))
+
+  def add_box(self, center, size, mat, color, label=None) -> None:
+    del label
+    self.boxes.append(
+      (
+        np.asarray(center, dtype=np.float64),
+        np.asarray(size, dtype=np.float64),
+        np.asarray(mat, dtype=np.float64),
+        color,
+      )
+    )
+
+  def add_arrow(self, start, end, color, width=0.015, label=None) -> None:
+    del label
+    self.arrows.append(
+      (np.asarray(start, dtype=np.float64), np.asarray(end, dtype=np.float64), color, float(width))
+    )
+
+
+def _make_mock_foothold_term(debug_vis: bool = True) -> FootholdPlacementReward:
+  xs = torch.arange(15, dtype=torch.float32) * 0.04
+  ys = (torch.arange(5, dtype=torch.float32) - 2.0) * 0.04
+  gx, gy = torch.meshgrid(xs, ys, indexing="xy")
+  offsets = torch.stack([gx.flatten(), gy.flatten(), torch.zeros(gx.numel())], dim=-1)
+  mock_ray = SimpleNamespace(_local_offsets=offsets, num_rays_per_frame=gx.numel())
+  mock_robot = SimpleNamespace(
+    find_sites=lambda names, preserve_order=True: ([0, 1], list(names)),
+    data=SimpleNamespace(
+      site_pos_w=torch.tensor([[[0.0, 0.20, 0.10], [0.0, -0.20, 0.0]]], dtype=torch.float32)
+    ),
+  )
+  mock_env = SimpleNamespace(
+    num_envs=1,
+    device="cpu",
+    scene={"robot": mock_robot, "foot_pointcloud": mock_ray},
+  )
+  cfg = SimpleNamespace(params={"debug_vis": debug_vis})
+  return FootholdPlacementReward(cfg, mock_env)  # type: ignore[arg-type]
+
+
+def test_foothold_debug_vis_renders_swing_and_stance_candidates() -> None:
+  term = _make_mock_foothold_term(debug_vis=True)
+  # Rotate liftoff forward axis to +Y (90 deg yaw) for left foot.
+  term._liftoff_fwd_xy[0, 0] = torch.tensor([0.0, 1.0])
+  term._prev_contact[0, 0] = False  # left swinging
+  term._prev_contact[0, 1] = True  # right in stance
+
+  # Left foot at (0.0, 0.20, 0.10): candidate 0 is closer along +Y (dy=0.05, dz=0.0)
+  # than candidate 1 (dy=0.40, dz=0.0), even though candidate 0 has a larger lateral X offset.
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.30, 0.25, 0.10])
+  term._cand_valid[0, 0, 0] = True
+  term._cand_pos_w[0, 0, 1] = torch.tensor([0.00, 0.60, 0.10])
+  term._cand_valid[0, 0, 1] = True
+  # Right foot (stance) has one retained candidate.
+  term._cand_pos_w[0, 1, 0] = torch.tensor([0.10, -0.20, 0.00])
+  term._cand_valid[0, 1, 0] = True
+
+  vis = _RecordingVisualizer(env_idx=0)
+  term.debug_vis(vis)  # type: ignore[arg-type]
+
+  # 2 left candidate spheres + 1 left best sphere + 1 right stance sphere = 4 spheres.
+  assert len(vis.spheres) == 4
+  assert len(vis.boxes) == 1
+  assert len(vis.arrows) == 1
+
+  # Verify nearest x-z candidate (index 0 along +Y) is highlighted and targeted.
+  best_center, best_size, best_mat, _ = vis.boxes[0]
+  assert np.allclose(best_center[:2], [0.30, 0.25], atol=1e-6)
+  assert np.allclose(best_size, [0.12, 0.04, 0.003], atol=1e-6)
+  expected_yaw = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+  assert np.allclose(best_mat, expected_yaw, atol=1e-6)
+  arrow_start, arrow_end, _, _ = vis.arrows[0]
+  assert np.allclose(arrow_start, [0.0, 0.20, 0.10], atol=1e-6)
+  assert np.allclose(arrow_end, [0.30, 0.25, 0.10], atol=1e-6)
+
+  # Toggling _debug_vis_enabled off emits nothing.
+  term._debug_vis_enabled = False
+  vis_off = _RecordingVisualizer(env_idx=0)
+  term.debug_vis(vis_off)  # type: ignore[arg-type]
+  assert not vis_off.spheres and not vis_off.boxes and not vis_off.arrows
+
+
+def test_play_env_cfg_enables_foothold_debug_vis() -> None:
+  from cref_mjlab.tasks.g1_cref_env_cfg import make_g1_cref_env_cfg
+
+  train_cfg = make_g1_cref_env_cfg(play=False, use_fcqr=False)
+  play_cfg = make_g1_cref_env_cfg(play=True, use_fcqr=False)
+  fcqr_play_cfg = make_g1_cref_env_cfg(play=True, use_fcqr=True)
+
+  assert train_cfg.rewards["foothold_placement"].params["debug_vis"] is False
+  assert play_cfg.rewards["foothold_placement"].params["debug_vis"] is True
+  assert "foothold_placement" not in fcqr_play_cfg.rewards
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")

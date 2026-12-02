@@ -311,6 +311,7 @@ def make_g1_cref_env_cfg(
         "ray_sensor_name": "foot_pointcloud",
         "contact_sensor_name": "feet_ground_contact",
         "command_name": "twist",
+        "debug_vis": False,
       },
     )
 
@@ -433,6 +434,8 @@ def make_g1_cref_env_cfg(
     cfg.scene.num_envs = 1
     cfg.episode_length_s = int(1e9)
     cfg.observations["proprio"].enable_corruption = False
+    if "foothold_placement" in cfg.rewards:
+      cfg.rewards["foothold_placement"].params["debug_vis"] = True
     cfg.events.pop("push_robot", None)
     cfg.events = {
       "randomize_terrain": EventTermCfg(
