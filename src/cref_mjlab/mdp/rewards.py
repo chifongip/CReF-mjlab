@@ -159,7 +159,12 @@ def torso_ang_vel_xy_l2(
 
 
 class FeetContactReward(ManagerTermBase):
-  """Standing + short-horizon (0.2 s) single-foot contact shaping (Table I)."""
+  """Standing + short-horizon (0.2 s) single-foot contact shaping (Table I).
+
+  Applies the same 2-step OR contact filter (``contact | prev_contact`` on
+  ``|F_z| > force_threshold``) as ``FeetAirTimeReward`` so 1-step micro-unloads
+  cannot earn single-contact reward while bypassing air-time shaping.
+  """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
     super().__init__(env)
@@ -173,19 +178,25 @@ class FeetContactReward(ManagerTermBase):
     self._history = torch.zeros(
       self.num_envs, self.window_steps, dtype=torch.bool, device=self.device
     )
+    self._prev_raw_contact = torch.zeros(
+      self.num_envs, 2, dtype=torch.bool, device=self.device
+    )
     self._cursor: int = 0
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
     self._history[env_ids] = False
+    self._prev_raw_contact[env_ids] = False
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
     sensor: ContactSensor = env.scene[self.sensor_name]
     force = sensor.data.force
     assert force is not None
-    in_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    in_contact = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
     single_contact = in_contact.sum(dim=-1) == 1
 
     self._history[:, self._cursor] = single_contact

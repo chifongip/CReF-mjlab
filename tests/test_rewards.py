@@ -10,6 +10,7 @@ from mjlab.tasks.registry import load_env_cfg
 import cref_mjlab.tasks  # noqa: F401
 from cref_mjlab.mdp.rewards import (
   FeetAirTimeReward,
+  FeetContactReward,
   FootImpactAccReward,
   FootImpactVelReward,
   fcqr_foothold_penalty,
@@ -168,6 +169,30 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   # Touchdown: env 0 (moving, vx=0.5) gets (0.5 - 0.10) = 0.40; env 1 (standing) gated to 0.0.
   mock_env.scene["feet_ground_contact"].data.force = planted
   assert torch.allclose(at_term(mock_env), torch.tensor([0.40, 0.0]), atol=1e-6)
+
+  # FeetContactReward uses matching 2-step OR contact_filt so 1-step unloads cannot farm reward.
+  fc_cfg = SimpleNamespace(
+    params={
+      "sensor_name": "feet_ground_contact",
+      "command_name": "twist",
+      "u_s": 0.1,
+      "window_s": 0.2,
+      "force_threshold": 1.0,
+    }
+  )
+  fc_term = FeetContactReward(fc_cfg, mock_env)  # type: ignore[arg-type]
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  # Env 0 moving (both feet planted -> 0.0), Env 1 standing (-> 1.0).
+  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
+  # 1-step foot 0 unload followed by planted -> contact_filt stays double-stance -> env 0 stays 0.0.
+  mock_env.scene["feet_ground_contact"].data.force = foot0_air
+  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
+  # 2 consecutive unloaded steps confirm single-foot contact -> env 0 receives 1.0.
+  mock_env.scene["feet_ground_contact"].data.force = foot0_air
+  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
+  assert torch.allclose(fc_term(mock_env), torch.tensor([1.0, 1.0]))
 
   # Restore vel_w & force for FootImpactAccReward check.
   mock_env.scene["robot"].data.body_link_lin_vel_w = vel_w
