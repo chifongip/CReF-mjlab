@@ -196,9 +196,13 @@ All **21 terms** from Table I of the paper, with G1-native geometry targets (`TA
 ## 11. Play Overrides & RL / PPO Hyperparameters
 
 ### Play / Evaluation Overrides (`play=True`)
-- `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`.
-- Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`.
+- `scene.num_envs = 1` (overridable via `uv run play ... --num-envs N`), `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`.
+- Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`; prepends `randomize_terrain` (`mode="reset"`) ahead of `reset_base` for interactive playback (popped automatically by `cref_mjlab.rl.eval_utils.make_eval_env_and_actor` for deterministic benchmark runs).
 - Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 4`.
+- **Viewer (`ViewerConfig`)**: Tracks `robot/torso_link` (`origin_type = ASSET_BODY`, `entity_name = "robot"`, `body_name = "torso_link"`, `distance = 3.0`, `elevation = -5.0`, `azimuth = 90.0`) with `reward_bar_max_terms = 25` so all 21 reward terms display in Viser.
+- **Checkpoints & Playback (`CReFOnPolicyRunner`, `CReFRunnerCfg`)**:
+  - All five tasks write under `experiment_name = "cref_g1"` with variant-scoped `load_run = ".*_{run_name}$"` so `--checkpoint-file latest` and `--agent.resume True` stay isolated per task variant.
+  - `CReFOnPolicyRunner.load()` supports both full training checkpoints and lightweight actor-only playback checkpoints (also exportable via `save_playback_checkpoint()`), preserves `common_step_counter` during actor-only playback (`load_cfg={"actor": True}`), and resets recurrent hidden states + depth rollout caches on weight load/hot-swap.
 
 ### CReF Actor, Critic & `CReFPPO` (`src/cref_mjlab/rl/config.py`)
 - **Actor (`CReFActorModel`)**:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal, Tuple
 
@@ -92,7 +93,9 @@ def make_cref_rl_cfg(
   run_name: str = "",
 ) -> CReFRunnerCfg:
   """Build a CReFRunnerCfg for a given architectural ablation."""
+  load_run = f".*_{re.escape(run_name)}$" if run_name else ".*"
   return CReFRunnerCfg(
     run_name=run_name,
+    load_run=load_run,
     actor=CReFActorCfg(ablation=ablation),
   )

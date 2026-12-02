@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from collections.abc import Mapping
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -187,6 +188,21 @@ class CReFActorModel(MLPModel):
     if isinstance(first_conv, nn.Conv2d) and first_conv.weight.is_cuda:
       self.depth_tokenizer.to(memory_format=torch.channels_last)
       self.depth_compressor.to(memory_format=torch.channels_last)
+    return res
+
+  def load_state_dict(
+    self,
+    state_dict: Mapping[str, Any],
+    strict: bool = True,
+    assign: bool = False,
+  ):
+    res = super().load_state_dict(state_dict, strict=strict, assign=assign)
+    self.invalidate_rollout_cache()
+    if assign:
+      first_conv = self.depth_tokenizer.conv[0]
+      if isinstance(first_conv, nn.Conv2d) and first_conv.weight.is_cuda:
+        self.depth_tokenizer.to(memory_format=torch.channels_last)
+        self.depth_compressor.to(memory_format=torch.channels_last)
     return res
 
   def invalidate_rollout_cache(self) -> None:
@@ -495,16 +511,21 @@ class CReFActorModel(MLPModel):
       self._c_est = None
       self.invalidate_rollout_cache()
       return
-    done_bool = dones.bool()
+    done_bool = dones.bool().reshape(-1)
     mask = ~done_bool.view(1, -1, 1)
     if self._h_gru is not None:
-      self._h_gru = self._h_gru * mask
+      self._h_gru = self._h_gru * mask.to(self._h_gru.device)
     if self._h_est is not None:
-      self._h_est = self._h_est * mask
+      self._h_est = self._h_est * mask.to(self._h_est.device)
     if self._c_est is not None:
-      self._c_est = self._c_est * mask
-    if self._rollout_cache_valid is not None and self._rollout_cache_valid.shape[0] == done_bool.shape[0]:
-      self._rollout_cache_valid = self._rollout_cache_valid & ~done_bool
+      self._c_est = self._c_est * mask.to(self._c_est.device)
+    if (
+      self._rollout_cache_valid is not None
+      and self._rollout_cache_valid.shape[0] == done_bool.shape[0]
+    ):
+      self._rollout_cache_valid = self._rollout_cache_valid & ~done_bool.to(
+        self._rollout_cache_valid.device
+      )
 
   def detach_hidden_state(self, dones: torch.Tensor | None = None) -> None:
     if dones is None:

@@ -399,13 +399,30 @@ def make_g1_cref_env_cfg(
         ccd_iterations=50,
       ),
     ),
-    viewer=ViewerConfig(body_name="torso_link"),
+    viewer=ViewerConfig(
+      origin_type=ViewerConfig.OriginType.ASSET_BODY,
+      entity_name="robot",
+      body_name="torso_link",
+      distance=3.0,
+      elevation=-5.0,
+      azimuth=90.0,
+      reward_bar_max_terms=25,
+    ),
   )
 
   if play:
+    cfg.scene.num_envs = 1
     cfg.episode_length_s = int(1e9)
     cfg.observations["proprio"].enable_corruption = False
     cfg.events.pop("push_robot", None)
+    cfg.events = {
+      "randomize_terrain": EventTermCfg(
+        func=envs_mdp.randomize_terrain,
+        mode="reset",
+        params={},
+      ),
+      **cfg.events,
+    }
     cfg.terminations.pop("out_of_terrain_bounds", None)
     cfg.curriculum = {}
     if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:

@@ -58,6 +58,25 @@ uv run train CReF-G1-Full \
   --agent.logger wandb
 ```
 
+## Playback (`uv run play`)
+
+Play back any trained or actor-only playback checkpoint using `mjlab`'s interactive viewer (`viser` or `native`) with live checkpoint hot-swapping and optional offscreen video recording:
+
+```bash
+# Latest local checkpoint for a specific task variant (isolated per task via load_run):
+uv run play CReF-G1-Full --checkpoint-file latest
+
+# Explicit local checkpoint (full training checkpoint or actor-only playback checkpoint):
+uv run play CReF-G1-Full --checkpoint-file /path/to/model_20000.pt
+
+# From a W&B run:
+uv run play CReF-G1-Full --wandb-run-path entity/project/run_id
+
+# Record an MP4 clip (saved under <checkpoint_dir>/videos/play/) or visualize multiple envs:
+uv run play CReF-G1-Full --checkpoint-file latest --video True --video-length 200
+uv run play CReF-G1-Full --checkpoint-file latest --num-envs 16 --viewer viser
+```
+
 ## Evaluation & Paper Analysis Scripts
 
 - **Table II & Table III (Terrain Traversal SR & Stair Ascent/Descent Failures)**:
