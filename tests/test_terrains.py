@@ -101,10 +101,82 @@ def test_platform_terrain_height(level: str, expected_height: float) -> None:
   assert _raycast_z(model, data, plat_mid_x, y_mid) == pytest.approx(expected_height, abs=1e-4)
 
 
-def test_train_curriculum_terrain_compiles() -> None:
+def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
   cfg = make_cref_train_terrain_cfg()
   assert cfg.terrain_generator is not None
+  assert cfg.max_init_terrain_level == 2
   gen = TerrainGenerator(cfg.terrain_generator, device="cpu")
   spec = mujoco.MjSpec()
   gen.compile(spec)
-  assert gen.terrain_origins.shape == (10, 4, 3)
+  assert gen.terrain_origins.shape == (10, 5, 3)
+
+  model = spec.compile()
+  data = mujoco.MjData(model)
+  mujoco.mj_forward(model, data)
+
+  # Inspect highest difficulty row (row 9 -> difficulty=1.0) across all 5 columns:
+  # col 0: flat, col 1: stairs_up (0.20m), col 2: stairs_down (0.20m),
+  # col 3: gap (0.75m), col 4: platform (0.40m).
+  cardinals = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))
+
+  # col 0: flat tile at z=0 in all 4 directions.
+  o_flat = gen.terrain_origins[9, 0]
+  assert o_flat[2] == pytest.approx(0.0, abs=1e-4)
+  for dx, dy in cardinals:
+    assert _raycast_z(model, data, o_flat[0] + 2.0 * dx, o_flat[1] + 2.0 * dy) == pytest.approx(
+      0.0, abs=1e-4
+    )
+
+  # col 1: recessed pyramid stairs ascending outward from center (z=-2.0m) in all 4 directions.
+  o_up = gen.terrain_origins[9, 1]
+  assert o_up[2] == pytest.approx(-2.0, abs=1e-4)
+  assert _raycast_z(model, data, o_up[0], o_up[1]) == pytest.approx(-2.0, abs=1e-4)
+  for dx, dy in cardinals:
+    # Step 1 midpoint is at r = 1.0 + 0.15 = 1.15m from center -> z = -1.8m.
+    assert _raycast_z(model, data, o_up[0] + 1.15 * dx, o_up[1] + 1.15 * dy) == pytest.approx(
+      -1.8, abs=1e-4
+    )
+    # Outer rim midpoint is at r = 3.85m -> z = 0.0m.
+    assert _raycast_z(model, data, o_up[0] + 3.85 * dx, o_up[1] + 3.85 * dy) == pytest.approx(
+      0.0, abs=1e-4
+    )
+
+  # col 2: raised pyramid stairs descending outward from center (z=+2.0m) in all 4 directions.
+  o_down = gen.terrain_origins[9, 2]
+  assert o_down[2] == pytest.approx(2.0, abs=1e-4)
+  assert _raycast_z(model, data, o_down[0], o_down[1]) == pytest.approx(2.0, abs=1e-4)
+  for dx, dy in cardinals:
+    assert _raycast_z(model, data, o_down[0] + 1.15 * dx, o_down[1] + 1.15 * dy) == pytest.approx(
+      1.8, abs=1e-4
+    )
+    assert _raycast_z(model, data, o_down[0] + 3.85 * dx, o_down[1] + 3.85 * dy) == pytest.approx(
+      0.0, abs=1e-4
+    )
+
+  # col 3: concentric moat gaps (width=0.75m, recessed pit z=-1.5m) in all 4 directions.
+  o_gap = gen.terrain_origins[9, 3]
+  assert _raycast_z(model, data, o_gap[0], o_gap[1]) == pytest.approx(0.0, abs=1e-4)
+  for dx, dy in cardinals:
+    # First gap center at r = 1.0 + 0.375 = 1.375m -> z = -1.5m.
+    assert _raycast_z(model, data, o_gap[0] + 1.375 * dx, o_gap[1] + 1.375 * dy) == pytest.approx(
+      -1.5, abs=1e-4
+    )
+    # Landing ring center at r = 1.75 + 0.6 = 2.35m -> z = 0.0m.
+    assert _raycast_z(model, data, o_gap[0] + 2.35 * dx, o_gap[1] + 2.35 * dy) == pytest.approx(
+      0.0, abs=1e-4
+    )
+    # Second gap center at r = 2.95 + 0.375 = 3.325m -> z = -1.5m.
+    assert _raycast_z(model, data, o_gap[0] + 3.325 * dx, o_gap[1] + 3.325 * dy) == pytest.approx(
+      -1.5, abs=1e-4
+    )
+
+  # col 4: concentric raised platform ring (height=0.40m, r in [1.0, 2.5]) in all 4 directions.
+  o_plat = gen.terrain_origins[9, 4]
+  assert _raycast_z(model, data, o_plat[0], o_plat[1]) == pytest.approx(0.0, abs=1e-4)
+  for dx, dy in cardinals:
+    assert _raycast_z(model, data, o_plat[0] + 1.75 * dx, o_plat[1] + 1.75 * dy) == pytest.approx(
+      0.40, abs=1e-4
+    )
+    assert _raycast_z(model, data, o_plat[0] + 3.25 * dx, o_plat[1] + 3.25 * dy) == pytest.approx(
+      0.0, abs=1e-4
+    )

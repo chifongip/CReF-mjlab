@@ -10,6 +10,7 @@ from mjlab.entity import Entity
 from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor, RayCastSensor
+from mjlab.utils.lab_api.math import quat_apply_inverse
 
 from cref_mjlab.robots.g1 import (
   ALL_JOINT_NAMES,
@@ -32,6 +33,8 @@ _ANKLE_X_CFG = SceneEntityCfg("robot", joint_names=ANKLE_X_JOINT_NAMES)
 _FEET_BODY_CFG = SceneEntityCfg(
   "robot", body_names=("left_ankle_roll_link", "right_ankle_roll_link")
 )
+_TORSO_BODY_CFG = SceneEntityCfg("robot", body_names=("torso_link",))
+_WAIST_YAW_CFG = SceneEntityCfg("robot", joint_names=("waist_yaw_joint",))
 
 
 _ASSET_ID_CACHE: WeakKeyDictionary[
@@ -117,6 +120,42 @@ def orientation_exp(
   asset: Entity = env.scene[asset_cfg.name]
   r_xy = asset.data.projected_gravity_b[:, :2]
   return torch.exp(-10.0 * torch.norm(r_xy, dim=-1))
+
+
+def torso_orientation_exp(
+  env: ManagerBasedRlEnv,
+  sigma: float = 0.05,
+  torso_cfg: SceneEntityCfg = _TORSO_BODY_CFG,
+  waist_yaw_cfg: SceneEntityCfg = _WAIST_YAW_CFG,
+) -> torch.Tensor:
+  """G1 torso uprightness + waist yaw alignment reward (adapted from RPL-mjlab).
+
+  Computes exp(-(||r_xy^{grav, torso}||^2 + q_{waist_yaw}^2) / sigma), keeping
+  torso_link (and cam_front_depth) level and forward-facing while leaving
+  waist_roll/waist_pitch free to compensate for pelvis tilt on stairs/platforms.
+  """
+  asset: Entity = env.scene[torso_cfg.name]
+  torso_ids = _resolve_entity_ids(asset, torso_cfg, "body", ("torso_link",))
+  waist_yaw_ids = _resolve_entity_ids(asset, waist_yaw_cfg, "joint", ("waist_yaw_joint",))
+  torso_quat = asset.data.body_link_quat_w[:, torso_ids[0]]  # [B, 4] (w, x, y, z)
+  gravity_w = torso_quat.new_tensor((0.0, 0.0, -1.0)).expand(torso_quat.shape[0], 3)
+  proj_grav_torso = quat_apply_inverse(torso_quat, gravity_w)
+  q_waist_yaw = asset.data.joint_pos[:, waist_yaw_ids[0]]
+  err = torch.sum(torch.square(proj_grav_torso[:, :2]), dim=-1) + torch.square(q_waist_yaw)
+  return torch.exp(-err / sigma)
+
+
+def torso_ang_vel_xy_l2(
+  env: ManagerBasedRlEnv,
+  torso_cfg: SceneEntityCfg = _TORSO_BODY_CFG,
+) -> torch.Tensor:
+  """Torso roll/pitch angular velocity squared penalty (from RPL-mjlab)."""
+  asset: Entity = env.scene[torso_cfg.name]
+  torso_ids = _resolve_entity_ids(asset, torso_cfg, "body", ("torso_link",))
+  torso_quat = asset.data.body_link_quat_w[:, torso_ids[0]]
+  torso_ang_vel_w = asset.data.body_link_ang_vel_w[:, torso_ids[0]]
+  torso_ang_vel_b = quat_apply_inverse(torso_quat, torso_ang_vel_w)
+  return torch.sum(torch.square(torso_ang_vel_b[:, :2]), dim=-1)
 
 
 class FeetContactReward(ManagerTermBase):
@@ -236,17 +275,49 @@ def action_smoothness_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
   return torch.sum(diff * diff, dim=-1)
 
 
-def feet_air_time_penalty(
-  env: ManagerBasedRlEnv,
-  sensor_name: str = "feet_ground_contact",
-  threshold_s: float = 0.5,
-) -> torch.Tensor:
-  """Air-time shaping at first contact: sum_f I_first^f * (0.5 - T_air^f) (Table I)."""
-  sensor: ContactSensor = env.scene[sensor_name]
-  first_contact = sensor.compute_first_contact(env.step_dt)
-  last_air_time = sensor.data.last_air_time
-  assert last_air_time is not None
-  return torch.sum((threshold_s - last_air_time) * first_contact.float(), dim=-1)
+class FeetAirTimeReward(ManagerTermBase):
+  """Force-filtered air-time shaping at touchdown: sum_f I_first^f * (0.5 - T_air^f) (Table I).
+
+  Tracks aerial duration using ``|F_z| > force_threshold`` instead of raw ``found > 0``
+  contact presence so micro-contact chatter does not prematurely reset swing air time.
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.threshold_s: float = float(params.get("threshold_s", 0.5))
+    self.force_threshold: float = float(params.get("force_threshold", 1.0))
+    self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._has_prev = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
+    self._air_time[env_ids] = 0.0
+    self._prev_contact[env_ids] = False
+    self._has_prev[env_ids] = False
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    sensor: ContactSensor = env.scene[self.sensor_name]
+    force = sensor.data.force
+    assert force is not None
+    in_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    first_contact = (
+      (~self._prev_contact)
+      & in_contact
+      & self._has_prev.unsqueeze(-1)
+      & (self._air_time > 0.0)
+    )
+    val = torch.sum((self.threshold_s - self._air_time) * first_contact.float(), dim=-1)
+    self._air_time = torch.where(
+      in_contact, torch.zeros_like(self._air_time), self._air_time + env.step_dt
+    )
+    self._prev_contact.copy_(in_contact)
+    self._has_prev.fill_(True)
+    return val
 
 
 def foot_slip_penalty(
@@ -255,13 +326,13 @@ def foot_slip_penalty(
   force_threshold: float = 5.0,
   asset_cfg: SceneEntityCfg = _FEET_BODY_CFG,
 ) -> torch.Tensor:
-  """Planar foot slip speed when contact force ||F^f|| > 5 N (Table I)."""
+  """3D foot slip speed ||v_xyz^f|| when contact force ||F^f|| > 5 N (Table I)."""
   asset: Entity = env.scene[asset_cfg.name]
   body_ids = _resolve_entity_ids(
     asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
   )
-  vel_xy = asset.data.body_link_lin_vel_w[:, body_ids, :2]  # [B, 2, 2]
-  speed = torch.norm(vel_xy, dim=-1)
+  vel_xyz = asset.data.body_link_lin_vel_w[:, body_ids, :3]  # [B, 2, 3]
+  speed = torch.norm(vel_xyz, dim=-1)
   sensor: ContactSensor = env.scene[sensor_name]
   force = sensor.data.force
   assert force is not None
@@ -308,25 +379,55 @@ class FootImpactAccReward(ManagerTermBase):
     return torch.sum(in_contact.float() * excess, dim=-1)
 
 
-def foot_impact_vel_penalty(
-  env: ManagerBasedRlEnv,
-  sensor_name: str = "feet_ground_contact",
-  v_0: float = 0.5,
-  force_threshold: float = 1.0,
-  asset_cfg: SceneEntityCfg = _FEET_BODY_CFG,
-) -> torch.Tensor:
-  """Vertical foot impact velocity penalty sum_f [|v_z^f| - v_0]_+ (Table I)."""
-  asset: Entity = env.scene[asset_cfg.name]
-  body_ids = _resolve_entity_ids(
-    asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
-  )
-  vz = asset.data.body_link_lin_vel_w[:, body_ids, 2]
-  sensor: ContactSensor = env.scene[sensor_name]
-  force = sensor.data.force
-  assert force is not None
-  in_contact = foot_vertical_contact_mask(force, force_threshold)
-  excess = torch.clamp(torch.abs(vz) - v_0, min=0.0)
-  return torch.sum(in_contact.float() * excess, dim=-1)
+class FootImpactVelReward(ManagerTermBase):
+  """Vertical foot impact velocity penalty using pre-impact |v_{z,t-1}| at touchdown (Table I).
+
+  Because MuJoCo resolves contact impulses within the substep before rewards run,
+  post-impact |v_z| during contact is near zero. Evaluating max(|v_{z,t-1}|, |v_{z,t}|)
+  on touchdown (|F_z| > force_threshold) captures the actual landing speed without
+  penalizing upward swing clearance over stairs and platforms.
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.v_0: float = float(params.get("v_0", 0.5))
+    self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.force_threshold: float = float(params.get("force_threshold", 1.0))
+    self.robot: Entity = env.scene["robot"]
+    ids, _ = self.robot.find_bodies(
+      ("left_ankle_roll_link", "right_ankle_roll_link"), preserve_order=True
+    )
+    self.body_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
+    self._prev_vz = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._has_prev = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
+    self._prev_vz[env_ids] = 0.0
+    self._prev_contact[env_ids] = False
+    self._has_prev[env_ids] = False
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    vz = self.robot.data.body_link_lin_vel_w[:, self.body_ids, 2]
+    sensor: ContactSensor = env.scene[self.sensor_name]
+    force = sensor.data.force
+    assert force is not None
+    in_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    touchdown = (~self._prev_contact) & in_contact & self._has_prev.unsqueeze(-1)
+    impact_speed = torch.where(
+      touchdown,
+      torch.maximum(torch.abs(self._prev_vz), torch.abs(vz)),
+      torch.abs(vz),
+    )
+    self._prev_vz.copy_(vz)
+    self._prev_contact.copy_(in_contact)
+    self._has_prev.fill_(True)
+    excess = torch.clamp(impact_speed - self.v_0, min=0.0)
+    return torch.sum(in_contact.float() * excess, dim=-1)
 
 
 def dof_pos_limits(

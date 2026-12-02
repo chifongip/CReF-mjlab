@@ -23,9 +23,11 @@ from mjlab.utils.noise import UniformNoiseCfg as Unoise
 from mjlab.viewer import ViewerConfig
 
 from cref_mjlab.mdp import (
+  FeetAirTimeReward,
   FeetContactReward,
   FootholdPlacementReward,
   FootImpactAccReward,
+  FootImpactVelReward,
   G1LowerBodyPdActionCfg,
   action_smoothness_l2,
   ang_vel_tracking_exp,
@@ -35,9 +37,7 @@ from cref_mjlab.mdp import (
   dof_pos_limits,
   dof_vel_limits,
   fcqr_foothold_penalty,
-  feet_air_time_penalty,
   feet_y_distance_exp,
-  foot_impact_vel_penalty,
   foot_slip_penalty,
   hip_pos_l2,
   lin_vel_tracking_exp,
@@ -46,6 +46,8 @@ from cref_mjlab.mdp import (
   lower_body_joint_vel,
   orientation_exp,
   stumble_penalty,
+  torso_ang_vel_xy_l2,
+  torso_orientation_exp,
 )
 from cref_mjlab.mdp.commands import make_cref_command_cfg
 from cref_mjlab.mdp.curriculums import terrain_levels_vel
@@ -124,15 +126,17 @@ def make_g1_cref_env_cfg(
       fields=("found", "force"),
       reduce="netforce",
       num_slots=1,
-      track_air_time=True,
     ),
   )
 
   # Proprioceptive terms (Eq. 2): [omega_t, r_t^grav, u_t^cmd, q_t - q_0, qdot_t, a_{t-1}] = 54-d.
+  # Standard Isaac Gym / RPL-mjlab scales (ang_vel=0.25, joint_vel=0.05) keep inputs O(1);
+  # MJLab applies noise prior to scaling.
   proprio_terms = {
     "base_ang_vel": ObservationTermCfg(
       func=envs_mdp.base_ang_vel,
       noise=Unoise(n_min=-0.2, n_max=0.2),
+      scale=0.25,
     ),
     "projected_gravity": ObservationTermCfg(
       func=envs_mdp.projected_gravity,
@@ -149,26 +153,27 @@ def make_g1_cref_env_cfg(
     "joint_vel": ObservationTermCfg(
       func=lower_body_joint_vel,
       noise=Unoise(n_min=-1.5, n_max=1.5),
+      scale=0.05,
     ),
     "last_action": ObservationTermCfg(func=envs_mdp.last_action),
   }
 
   # Noise-free critic observation terms (Eq. 3): [o_t^p, v_t, m_t] = 244-d.
   critic_terms = {
-    "base_ang_vel": ObservationTermCfg(func=envs_mdp.base_ang_vel),
+    "base_ang_vel": ObservationTermCfg(func=envs_mdp.base_ang_vel, scale=0.25),
     "projected_gravity": ObservationTermCfg(func=envs_mdp.projected_gravity),
     "command": ObservationTermCfg(
       func=envs_mdp.generated_commands,
       params={"command_name": "twist"},
     ),
     "joint_pos": ObservationTermCfg(func=lower_body_joint_pos_rel),
-    "joint_vel": ObservationTermCfg(func=lower_body_joint_vel),
+    "joint_vel": ObservationTermCfg(func=lower_body_joint_vel, scale=0.05),
     "last_action": ObservationTermCfg(func=envs_mdp.last_action),
     "base_lin_vel": ObservationTermCfg(func=envs_mdp.base_lin_vel),
     "terrain_height_scan": ObservationTermCfg(
       func=envs_mdp.height_scan,
       params={"sensor_name": "terrain_scan"},
-      scale=0.2,
+      scale=1.0,
     ),
   }
 
@@ -205,7 +210,7 @@ def make_g1_cref_env_cfg(
     ),
   }
 
-  # All 21 Table I reward terms (foothold_placement replaced by FCQR when use_fcqr=True).
+  # All 21 Table I reward terms plus 2 G1 torso stability terms (adapted from RPL-mjlab).
   rewards: dict[str, RewardTermCfg] = {
     "lin_vel_tracking": RewardTermCfg(
       func=lin_vel_tracking_exp,
@@ -218,6 +223,11 @@ def make_g1_cref_env_cfg(
       params={"command_name": "twist", "sigma_omega": 0.25},
     ),
     "orientation": RewardTermCfg(func=orientation_exp, weight=1.0),
+    "torso_orientation": RewardTermCfg(
+      func=torso_orientation_exp,
+      weight=1.0,
+      params={"sigma": 0.05},
+    ),
     "feet_contact": RewardTermCfg(
       func=FeetContactReward,
       weight=1.5,
@@ -236,6 +246,7 @@ def make_g1_cref_env_cfg(
     ),
     "lin_vel_z": RewardTermCfg(func=lin_vel_z_l2, weight=-1.0),
     "ang_vel_xy": RewardTermCfg(func=ang_vel_xy_l2, weight=-0.05),
+    "torso_ang_vel_xy": RewardTermCfg(func=torso_ang_vel_xy_l2, weight=-0.2),
     "joint_vel": RewardTermCfg(
       func=envs_mdp.joint_vel_l2,
       weight=-1e-3,
@@ -246,9 +257,13 @@ def make_g1_cref_env_cfg(
     "action_rate": RewardTermCfg(func=envs_mdp.action_rate_l2, weight=-0.01),
     "action_smoothness": RewardTermCfg(func=action_smoothness_l2, weight=-0.01),
     "feet_air_time": RewardTermCfg(
-      func=feet_air_time_penalty,
+      func=FeetAirTimeReward,
       weight=-2.5,
-      params={"sensor_name": "feet_ground_contact", "threshold_s": 0.5},
+      params={
+        "sensor_name": "feet_ground_contact",
+        "threshold_s": 0.5,
+        "force_threshold": 1.0,
+      },
     ),
     "foot_slip": RewardTermCfg(
       func=foot_slip_penalty,
@@ -261,9 +276,13 @@ def make_g1_cref_env_cfg(
       params={"sensor_name": "feet_ground_contact", "a_0": 25.0},
     ),
     "foot_impact_vel": RewardTermCfg(
-      func=foot_impact_vel_penalty,
+      func=FootImpactVelReward,
       weight=-1.5,
-      params={"sensor_name": "feet_ground_contact", "v_0": 0.5},
+      params={
+        "sensor_name": "feet_ground_contact",
+        "v_0": 0.5,
+        "force_threshold": 1.0,
+      },
     ),
     "dof_pos_limits": RewardTermCfg(func=dof_pos_limits, weight=-10.0),
     "dof_vel_limits": RewardTermCfg(func=dof_vel_limits, weight=-0.6),
@@ -428,6 +447,6 @@ def make_g1_cref_env_cfg(
     if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
       cfg.scene.terrain.terrain_generator.curriculum = False
       cfg.scene.terrain.terrain_generator.num_rows = 4
-      cfg.scene.terrain.terrain_generator.num_cols = 4
+      cfg.scene.terrain.terrain_generator.num_cols = 5
 
   return cfg

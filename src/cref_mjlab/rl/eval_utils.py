@@ -13,7 +13,6 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 import torch
 
 from cref_mjlab.rl.actor import CReFActorModel
-from cref_mjlab.rl.runner import CReFOnPolicyRunner
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnvCfg
@@ -39,6 +38,7 @@ def make_eval_env_and_actor(
   from mjlab.utils.os import get_checkpoint_path
 
   import cref_mjlab.tasks  # noqa: F401
+  from cref_mjlab.rl.runner import CReFOnPolicyRunner
 
   rl_cfg = load_rl_cfg(task_id)
   if str(checkpoint) == "latest":

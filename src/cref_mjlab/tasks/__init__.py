@@ -2,7 +2,8 @@
 
 from mjlab.tasks.registry import register_mjlab_task
 
-from cref_mjlab.rl import CReFOnPolicyRunner, make_cref_rl_cfg
+from cref_mjlab.rl.config import make_cref_rl_cfg
+from cref_mjlab.rl.runner import CReFOnPolicyRunner
 from cref_mjlab.tasks.g1_cref_env_cfg import make_g1_cref_env_cfg
 
 register_mjlab_task(

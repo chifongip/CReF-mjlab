@@ -39,34 +39,6 @@ class CReFOnPolicyRunner(MjlabOnPolicyRunner):
     """
     loaded_dict = torch.load(path, map_location=map_location, weights_only=False)
 
-    if "model_state_dict" in loaded_dict:
-      model_state_dict = loaded_dict.pop("model_state_dict")
-      actor_state_dict = {}
-      critic_state_dict = {}
-
-      for key, value in model_state_dict.items():
-        if key.startswith("actor."):
-          actor_state_dict[key.replace("actor.", "mlp.", 1)] = value
-        elif key.startswith("actor_obs_normalizer."):
-          actor_state_dict[key.replace("actor_obs_normalizer.", "obs_normalizer.", 1)] = value
-        elif key in ("std", "log_std"):
-          actor_state_dict[key] = value
-
-        if key.startswith("critic."):
-          critic_state_dict[key.replace("critic.", "mlp.", 1)] = value
-        elif key.startswith("critic_obs_normalizer."):
-          critic_state_dict[key.replace("critic_obs_normalizer.", "obs_normalizer.", 1)] = value
-
-      loaded_dict["actor_state_dict"] = actor_state_dict
-      if critic_state_dict:
-        loaded_dict["critic_state_dict"] = critic_state_dict
-
-    actor_sd = loaded_dict.get("actor_state_dict", {})
-    if "std" in actor_sd:
-      actor_sd["distribution.std_param"] = actor_sd.pop("std")
-    if "log_std" in actor_sd:
-      actor_sd["distribution.log_std_param"] = actor_sd.pop("log_std")
-
     effective_load_cfg = load_cfg
     if effective_load_cfg is None and (
       "critic_state_dict" not in loaded_dict or "optimizer_state_dict" not in loaded_dict

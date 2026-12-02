@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import mujoco
 import numpy as np
@@ -16,6 +17,70 @@ from mjlab.utils.color import brand_ramp
 _STAIR_BLUE = (0.20, 0.45, 0.95)
 _FLOOR_GRAY = (0.45, 0.45, 0.45, 1.0)
 
+TILE_SIZE: float = 8.0
+TILE_SPACING: float = 1.0
+PLATFORM_SIZE: float = 2.0
+
+
+def add_box_xy(
+  body: mujoco.MjsBody,
+  low_xy: tuple[float, float],
+  high_xy: tuple[float, float],
+  z_bot: float,
+  z_top: float,
+  rgba: tuple[float, float, float, float],
+) -> TerrainGeometry:
+  """Add an axis-aligned solid box spanning [low_xy, high_xy] x [z_bot, z_top]."""
+  lx = max(1e-4, high_xy[0] - low_xy[0])
+  ly = max(1e-4, high_xy[1] - low_xy[1])
+  lz = max(1e-4, z_top - z_bot)
+  geom = body.add_geom(
+    type=mujoco.mjtGeom.mjGEOM_BOX,
+    pos=(
+      0.5 * (low_xy[0] + high_xy[0]),
+      0.5 * (low_xy[1] + high_xy[1]),
+      0.5 * (z_bot + z_top),
+    ),
+    size=(0.5 * lx, 0.5 * ly, 0.5 * lz),
+  )
+  return TerrainGeometry(geom=geom, color=rgba)
+
+
+def add_square_ring(
+  body: mujoco.MjsBody,
+  outer_low: float,
+  outer_high: float,
+  inner_low: float,
+  inner_high: float,
+  z_bot: float,
+  z_top: float,
+  rgba: tuple[float, float, float, float],
+) -> list[TerrainGeometry]:
+  """Build a hollow square ring [outer_low, outer_high]^2 \\ [inner_low, inner_high]^2."""
+  strips = (
+    ((outer_low, outer_low), (inner_low, outer_high)),
+    ((inner_high, outer_low), (outer_high, outer_high)),
+    ((inner_low, outer_low), (inner_high, inner_low)),
+    ((inner_low, inner_high), (inner_high, outer_high)),
+  )
+  return [add_box_xy(body, lo, hi, z_bot, z_top, rgba) for lo, hi in strips]
+
+
+def add_tile_connectors(
+  body: mujoco.MjsBody,
+  tile_size: float,
+  tile_spacing: float,
+  floor_depth: float,
+) -> list[TerrainGeometry]:
+  """Add RPL-mjlab-style flat connectors along the +X and +Y tile borders."""
+  if tile_spacing <= 0.0:
+    return []
+  pitch = tile_size + tile_spacing
+  return [
+    add_box_xy(body, (tile_size, 0.0), (pitch, pitch), -floor_depth, 0.0, _FLOOR_GRAY),
+    add_box_xy(body, (0.0, tile_size), (tile_size, pitch), -floor_depth, 0.0, _FLOOR_GRAY),
+  ]
+
 
 @dataclass(frozen=True)
 class StairStepMetadata:
@@ -25,25 +90,6 @@ class StairStepMetadata:
   x_end: float
   z_top: float
   direction: str  # "ascending" | "descending" | "landing"
-
-
-def _add_solid_box(
-  body: mujoco.MjsBody,
-  x_start: float,
-  x_end: float,
-  width_y: float,
-  z_top: float,
-  floor_depth: float,
-  rgba: tuple[float, float, float, float],
-) -> TerrainGeometry:
-  length_x = max(1e-4, x_end - x_start)
-  height_z = max(1e-4, z_top + floor_depth)
-  geom = body.add_geom(
-    type=mujoco.mjtGeom.mjGEOM_BOX,
-    pos=(0.5 * (x_start + x_end), 0.5 * width_y, 0.5 * (z_top - floor_depth)),
-    size=(0.5 * length_x, 0.5 * width_y, 0.5 * height_z),
-  )
-  return TerrainGeometry(geom=geom, color=rgba)
 
 
 @dataclass(kw_only=True)
@@ -116,8 +162,8 @@ class CReFStairsTerrainCfg(SubTerrainCfg):
     geometries: list[TerrainGeometry] = []
     # Start flat landing.
     geometries.append(
-      _add_solid_box(
-        body, 0.0, self.start_length, size_y, 0.0, self.floor_depth, _FLOOR_GRAY
+      add_box_xy(
+        body, (0.0, 0.0), (self.start_length, size_y), -self.floor_depth, 0.0, _FLOOR_GRAY
       )
     )
 
@@ -133,8 +179,8 @@ class CReFStairsTerrainCfg(SubTerrainCfg):
         else _FLOOR_GRAY
       )
       geometries.append(
-        _add_solid_box(
-          body, step.x_start, x_end, size_y, step.z_top, self.floor_depth, rgba
+        add_box_xy(
+          body, (step.x_start, 0.0), (x_end, size_y), -self.floor_depth, step.z_top, rgba
         )
       )
 
@@ -142,10 +188,94 @@ class CReFStairsTerrainCfg(SubTerrainCfg):
     last_x = steps[-1].x_end if steps else self.start_length
     if last_x < size_x:
       geometries.append(
-        _add_solid_box(
-          body, last_x, size_x, size_y, 0.0, self.floor_depth, _FLOOR_GRAY
+        add_box_xy(
+          body, (last_x, 0.0), (size_x, size_y), -self.floor_depth, 0.0, _FLOOR_GRAY
         )
       )
 
     origin = np.array([self.spawn_x, 0.5 * size_y, 0.0], dtype=np.float64)
+    return TerrainOutput(origin=origin, geometries=geometries)
+
+
+@dataclass(kw_only=True)
+class CReFPyramidStairsTerrainCfg(SubTerrainCfg):
+  """Omni-directional 4-sided pyramid stairs matching RPL-mjlab & CReF Fig. 3.
+
+  Spawns the robot on a central ``platform_size x platform_size`` flat landing
+  surrounded on all 4 sides by stairs ascending outward (``direction="up"``) or
+  descending outward (``direction="down"``), framed by flat ``tile_spacing``
+  connectors matching ``RPL-mjlab/terrains/simplified.py``.
+  """
+
+  direction: Literal["up", "down"] = "up"
+  """Outward travel direction from the central spawn platform."""
+  riser_height_range: tuple[float, float] = (0.04, 0.20)
+  """Min/max riser height (m), interpolated linearly by difficulty."""
+  tread_depth: float = 0.30
+  """Tread depth (m) per step (30 cm in Table II)."""
+  tile_size: float = TILE_SIZE
+  """Active square obstacle tile size (m)."""
+  tile_spacing: float = TILE_SPACING
+  """Flat connector strip width (m) along +X and +Y borders."""
+  platform_size: float = PLATFORM_SIZE
+  """Central flat spawn platform side length (m)."""
+  floor_depth: float = 0.5
+  """Solid base thickness (m) below the lowest surface."""
+
+  def function(
+    self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator
+  ) -> TerrainOutput:
+    del rng
+    body = spec.body("terrain")
+    riser = self.riser_height_range[0] + difficulty * (
+      self.riser_height_range[1] - self.riser_height_range[0]
+    )
+    count = max(1, int(round((self.tile_size - self.platform_size) / (2.0 * self.tread_depth))))
+    peak = count * riser
+    geometries: list[TerrainGeometry] = []
+
+    if self.direction == "down":
+      # Raised pyramid: center at +peak descending outward to z=0 at the outer rim.
+      floor = -self.floor_depth
+      denom = max(peak, 1e-4)
+      for i in range(count + 1):
+        low = i * self.tread_depth
+        high = self.tile_size - low
+        z_top = i * riser
+        z_bot = floor if i == 0 else (i - 1) * riser
+        rgba = brand_ramp(_STAIR_BLUE, z_top / denom) if i > 0 else _FLOOR_GRAY
+        geometries.append(add_box_xy(body, (low, low), (high, high), z_bot, z_top, rgba))
+      center_z = peak
+    else:
+      # Recessed pyramid: center at -peak ascending outward to z=0 at the outer rim.
+      floor = -peak - self.floor_depth
+      denom = max(peak, 1e-4)
+      for i in range(count):
+        low = i * self.tread_depth
+        high = self.tile_size - low
+        inner_low = low + self.tread_depth
+        inner_high = high - self.tread_depth
+        z_top = -i * riser
+        rgba = brand_ramp(_STAIR_BLUE, (peak + z_top) / denom) if i > 0 else _FLOOR_GRAY
+        geometries.extend(
+          add_square_ring(body, low, high, inner_low, inner_high, floor, z_top, rgba)
+        )
+      inset = count * self.tread_depth
+      geometries.append(
+        add_box_xy(
+          body,
+          (inset, inset),
+          (self.tile_size - inset, self.tile_size - inset),
+          floor,
+          -peak,
+          _FLOOR_GRAY,
+        )
+      )
+      center_z = -peak
+
+    geometries.extend(
+      add_tile_connectors(body, self.tile_size, self.tile_spacing, self.floor_depth)
+    )
+    center = 0.5 * self.tile_size
+    origin = np.array([center, center, center_z], dtype=np.float64)
     return TerrainOutput(origin=origin, geometries=geometries)

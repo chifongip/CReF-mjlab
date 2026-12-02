@@ -30,6 +30,24 @@ def test_all_cref_tasks_registered() -> None:
     assert task_id in tasks
 
 
+def test_rl_package_import_has_no_circular_warning() -> None:
+  """Importing cref_mjlab.rl before mjlab must not emit circular-import warnings."""
+  proc = subprocess.run(
+    [
+      sys.executable,
+      "-c",
+      "from cref_mjlab.rl.eval_utils import make_eval_env_and_actor; "
+      "from cref_mjlab.rl import CReFOnPolicyRunner, make_cref_rl_cfg; "
+      "assert make_cref_rl_cfg().actor.obs_normalization is True",
+    ],
+    capture_output=True,
+    text=True,
+    check=True,
+  )
+  assert "Failed to load task package" not in proc.stdout
+  assert "Failed to load task package" not in proc.stderr
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for PPO smoke test")
 def test_end_to_end_cref_ppo_smoke_and_checkpoint(tmp_path: Path) -> None:
   task_id = "CReF-G1-Full"

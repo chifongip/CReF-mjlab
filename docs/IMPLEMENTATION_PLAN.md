@@ -61,7 +61,10 @@ Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoi
 3. **Reward, Foothold & Depth Scalar Thresholds** (baseline defaults):
    - Depth sensor: `d_max = 3.0 m`, `near_clip = 0.1 m` (with `mujoco_warp` miss `0.0` remapped to `d_max`).
    - Velocity tracking & standing: $\sigma_v = 0.25$, $\sigma_\omega = 0.25$, $v_s = 0.2\text{ m/s}$, $u_s = 0.1\text{ m/s}$.
-   - Foot impact: $a_0 = 50.0\text{ m/s}^2$, $v_0 = 0.5\text{ m/s}$ (applied when foot is in contact / at touchdown).
+   - Foot impact: $a_0 = 25.0\text{ m/s}^2$, $v_0 = 0.5\text{ m/s}$ (applied during contact, with `FootImpactVelReward` evaluating pre-impact $\max(|v_{z,t-1}^f|, |v_{z,t}^f|)$ at touchdown).
+   - G1 torso stability (adapted from `RPL-mjlab`): `torso_orientation` (`weight=1.0`, $\sigma=0.05$) and `torso_ang_vel_xy` (`weight=-0.2`) to stabilize the 3-DoF waist and torso-mounted `cam_front_depth` without locking waist roll/pitch balance assistance.
+   - Observation normalization & scales: `obs_normalization=True` on actor `proprio` and critic, with standard `RPL-mjlab` scales (`base_ang_vel=0.25`, `joint_vel=0.05`, `terrain_height_scan=1.0`; `priv_base_lin_vel` unscaled).
+   - Training terrains: `RPL-mjlab`-style `8 m × 8 m` (+ `1 m` connector) omni-directional square tiles (`flat`, `stairs_up`, `stairs_down`, concentric `gap`, concentric `platform`) across 10 continuous curriculum rows (`max_init_terrain_level=2`), preserving Table II/III linear evaluation tracks.
    - Foothold placement: window `24 cm × 10 cm`, stride `4 cm` (from paper); $r_{\text{th}} = 0.015\text{ m}$, $\eta_{\text{th}} = 0.95$, $h_{\min} = z_{\text{foot,liftoff}} - 0.45\text{ m}$, $s_{xz} = 0.05\text{ m}$.
 
 ---
@@ -101,7 +104,6 @@ CReF-mjlab/
 │   │   ├── foothold.py                  # GPU-vectorized Terrain-Aware Foothold Placement Reward (Eq. 17–23)
 │   │   ├── commands.py                  # Velocity commands (standing + walking + forward)
 │   │   ├── terminations.py              # Fall / tilt / out-of-bounds / timeout
-│   │   ├── events.py                    # Reset & physics domain randomization
 │   │   └── curriculums.py               # Terrain difficulty curriculum
 │   ├── rl/
 │   │   ├── __init__.py
@@ -134,7 +136,7 @@ CReF-mjlab/
    - **Forward Depth (`cam_front_depth`)**: `mjlab.sensor.CameraSensorCfg(name="cam_front_depth", parent_body="robot/torso_link", pos=(0.15, 0.06, 0.02), quat=(0.701336, 0.092259, -0.092333, -0.700778), fovy=69.00, width=64, height=48, data_types=("depth",))` wrapped by a lightweight `DepthBuffer` enforcing the 20 Hz update cadence, remapping `mujoco_warp`'s `0.0` background miss to `d_max`, clamping to `[near_clip, d_max]`, and computing `D_t = raw / d_max - 0.5`.
    - **Critic Elevation Map $m_t$**: `mjlab.sensor.RayCastSensorCfg` attached to `pelvis`, `ray_alignment="yaw"`, `GridPatternCfg(size=(1.6, 1.0), resolution=0.1)`, `include_geom_groups=(0,)`.
    - **Foot-End Point Cloud (Foothold Reward)**: `mjlab.sensor.RayCastSensorCfg` attached to `(left_foot_center, right_foot_center)`, `ray_alignment="yaw"`, `GridPatternCfg` at `0.04 m` resolution (exact `4 cm` stride alignment for `Tensor.unfold` over `24 cm × 10 cm` windows), `include_geom_groups=(0,)`.
-   - **Foot Contacts**: `mjlab.sensor.ContactSensorCfg` matching `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain`, `reduce="netforce"` (global world frame), `track_air_time=True`.
+   - **Foot Contacts**: `mjlab.sensor.ContactSensorCfg` matching `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain`, `reduce="netforce"` (global world frame).
 2. **RSL-RL 5.5.2 Dual-Recurrent State Packing**:
    - `CReFActorModel.get_hidden_state()` returns `(h_gru, h_est, c_est)` — a 3-tuple of `(1, B, H)` tensors natively supported by `RolloutStorage._save_hidden_states` and `recurrent_mini_batch_generator`.
    - In batched PPO update mode (`masks is not None`), CNN encoders run on `(T * N_traj, 1, 48, 64)`, the Estimator LSTM and Policy GRU run over padded `(T, N_traj, ...)`, `last_vel_pred = unpad_trajectories(v_hat_padded, masks)` feeds `CReFPPO`'s auxiliary $\ell_2$ loss against `unpad_trajectories(obs["priv_base_lin_vel"], masks)`, and `unpad_trajectories(y_t, masks)` feeds the policy MLP head.

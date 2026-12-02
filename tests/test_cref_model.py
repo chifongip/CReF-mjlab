@@ -26,7 +26,11 @@ def _make_dummy_obs(batch_size: int, device: str = "cpu") -> TensorDict:
   )
 
 
-def _make_actor(ablation: str = "full", detach_estimator: bool = True) -> CReFActorModel:
+def _make_actor(
+  ablation: str = "full",
+  detach_estimator: bool = True,
+  obs_normalization: bool = False,
+) -> CReFActorModel:
   obs = _make_dummy_obs(4)
   obs_groups = {"actor": ["proprio", "depth"], "critic": ["critic"]}
   return CReFActorModel(
@@ -34,6 +38,7 @@ def _make_actor(ablation: str = "full", detach_estimator: bool = True) -> CReFAc
     obs_groups=obs_groups,
     obs_set="actor",
     output_dim=15,
+    obs_normalization=obs_normalization,
     detach_estimator=detach_estimator,
     ablation=ablation,  # type: ignore[arg-type]
     distribution_cfg={
@@ -151,12 +156,15 @@ def test_gradient_isolation_when_detach_estimator_true() -> None:
   )
 
 
-def test_onnx_export_and_runtime_parity(tmp_path: Path) -> None:
-  actor = _make_actor("full")
+@pytest.mark.parametrize("obs_normalization", [False, True])
+def test_onnx_export_and_runtime_parity(tmp_path: Path, obs_normalization: bool) -> None:
+  actor = _make_actor("full", obs_normalization=obs_normalization)
+  if obs_normalization:
+    actor.update_normalization(_make_dummy_obs(16))
   actor.eval()
   onnx_model = actor.as_onnx()
   onnx_model.eval()
-  onnx_path = tmp_path / "cref_actor.onnx"
+  onnx_path = tmp_path / f"cref_actor_norm_{int(obs_normalization)}.onnx"
 
   dummy = onnx_model.get_dummy_inputs()
   torch.onnx.export(
@@ -251,7 +259,14 @@ def test_temporal_depth_deduplication_forward_and_gradient_parity(ablation: str)
     (h_est, c_est),
   )
   v_val = v_seq.reshape(total, 3)[valid_idx]
-  f_val = actor._fuse_multimodal(p_val, d_val, v_val)
+  z_d = actor.depth_tokenizer(d_val)
+  e_p = actor.proprio_tokenizer(p_val, v_val.detach())
+  if actor.cross_attn is not None:
+    x_val = actor.cross_attn(e_p, z_d)
+  else:
+    assert actor.depth_ln_ablation is not None
+    x_val = torch.cat([e_p, actor.depth_ln_ablation(z_d).mean(dim=1)], dim=-1)
+  f_val = actor.fusion(x_val)
   f_pad = f_val.new_zeros((total, f_val.shape[-1]))
   f_pad[valid_idx] = f_val
   y_seq, _ = actor.recurrent_fusion.forward_sequence(f_pad.view(t_steps, n_traj, -1), h_gru)

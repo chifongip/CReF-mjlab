@@ -4,8 +4,10 @@ from cref_mjlab.mdp.actions import G1LowerBodyPdAction, G1LowerBodyPdActionCfg
 from cref_mjlab.mdp.foothold import FootholdPlacementReward, extract_foothold_candidates
 from cref_mjlab.mdp.observations import lower_body_joint_pos_rel, lower_body_joint_vel
 from cref_mjlab.mdp.rewards import (
+  FeetAirTimeReward,
   FeetContactReward,
   FootImpactAccReward,
+  FootImpactVelReward,
   action_smoothness_l2,
   ang_vel_tracking_exp,
   ang_vel_xy_l2,
@@ -14,9 +16,7 @@ from cref_mjlab.mdp.rewards import (
   dof_pos_limits,
   dof_vel_limits,
   fcqr_foothold_penalty,
-  feet_air_time_penalty,
   feet_y_distance_exp,
-  foot_impact_vel_penalty,
   foot_slip_penalty,
   foot_vertical_contact_mask,
   hip_pos_l2,
@@ -24,11 +24,15 @@ from cref_mjlab.mdp.rewards import (
   lin_vel_z_l2,
   orientation_exp,
   stumble_penalty,
+  torso_ang_vel_xy_l2,
+  torso_orientation_exp,
 )
 
 __all__ = [
+  "FeetAirTimeReward",
   "FeetContactReward",
   "FootImpactAccReward",
+  "FootImpactVelReward",
   "FootholdPlacementReward",
   "G1LowerBodyPdAction",
   "G1LowerBodyPdActionCfg",
@@ -41,9 +45,7 @@ __all__ = [
   "dof_vel_limits",
   "extract_foothold_candidates",
   "fcqr_foothold_penalty",
-  "feet_air_time_penalty",
   "feet_y_distance_exp",
-  "foot_impact_vel_penalty",
   "foot_slip_penalty",
   "foot_vertical_contact_mask",
   "hip_pos_l2",
@@ -53,4 +55,6 @@ __all__ = [
   "lower_body_joint_vel",
   "orientation_exp",
   "stumble_penalty",
+  "torso_ang_vel_xy_l2",
+  "torso_orientation_exp",
 ]

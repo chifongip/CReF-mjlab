@@ -13,7 +13,14 @@ from mjlab.terrains.terrain_generator import (
 )
 from mjlab.utils.color import brand_ramp
 
-from cref_mjlab.terrains.stairs import _add_solid_box
+from cref_mjlab.terrains.stairs import (
+  PLATFORM_SIZE,
+  TILE_SIZE,
+  TILE_SPACING,
+  add_box_xy,
+  add_square_ring,
+  add_tile_connectors,
+)
 
 _PLATFORM_GREEN = (0.25, 0.78, 0.48)
 _FLOOR_GRAY = (0.45, 0.45, 0.45, 1.0)
@@ -32,7 +39,7 @@ class CReFFlatTerrainCfg(SubTerrainCfg):
     del difficulty, rng
     body = spec.body("terrain")
     size_x, size_y = self.size
-    geom = _add_solid_box(body, 0.0, size_x, size_y, 0.0, self.floor_depth, _FLOOR_GRAY)
+    geom = add_box_xy(body, (0.0, 0.0), (size_x, size_y), -self.floor_depth, 0.0, _FLOOR_GRAY)
     origin = np.array([self.spawn_x, 0.5 * size_y, 0.0], dtype=np.float64)
     return TerrainOutput(origin=origin, geometries=[geom])
 
@@ -69,7 +76,7 @@ class CReFPlatformTerrainCfg(SubTerrainCfg):
     geometries: list[TerrainGeometry] = []
     x = min(self.start_length, size_x)
     geometries.append(
-      _add_solid_box(body, 0.0, x, size_y, 0.0, self.floor_depth, _FLOOR_GRAY)
+      add_box_xy(body, (0.0, 0.0), (x, size_y), -self.floor_depth, 0.0, _FLOOR_GRAY)
     )
 
     plat_rgba = brand_ramp(_PLATFORM_GREEN, min(1.0, height / 0.45))
@@ -78,7 +85,7 @@ class CReFPlatformTerrainCfg(SubTerrainCfg):
         break
       plat_end = min(x + self.platform_length, size_x)
       geometries.append(
-        _add_solid_box(body, x, plat_end, size_y, height, self.floor_depth, plat_rgba)
+        add_box_xy(body, (x, 0.0), (plat_end, size_y), -self.floor_depth, height, plat_rgba)
       )
       x = plat_end
       if x >= size_x:
@@ -87,9 +94,96 @@ class CReFPlatformTerrainCfg(SubTerrainCfg):
         size_x if idx == self.num_platforms - 1 else min(x + self.gap_between_platforms, size_x)
       )
       geometries.append(
-        _add_solid_box(body, x, land_end, size_y, 0.0, self.floor_depth, _FLOOR_GRAY)
+        add_box_xy(body, (x, 0.0), (land_end, size_y), -self.floor_depth, 0.0, _FLOOR_GRAY)
       )
       x = land_end
 
     origin = np.array([self.spawn_x, 0.5 * size_y, 0.0], dtype=np.float64)
+    return TerrainOutput(origin=origin, geometries=geometries)
+
+
+@dataclass(kw_only=True)
+class CReFSquareFlatTerrainCfg(SubTerrainCfg):
+  """Flat omni-directional square tile matching RPL-mjlab's 8 m + 1 m tile pitch."""
+
+  tile_size: float = TILE_SIZE
+  tile_spacing: float = TILE_SPACING
+  floor_depth: float = 0.5
+
+  def function(
+    self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator
+  ) -> TerrainOutput:
+    del difficulty, rng
+    body = spec.body("terrain")
+    pitch = self.tile_size + self.tile_spacing
+    geom = add_box_xy(body, (0.0, 0.0), (pitch, pitch), -self.floor_depth, 0.0, _FLOOR_GRAY)
+    center = 0.5 * self.tile_size
+    origin = np.array([center, center, 0.0], dtype=np.float64)
+    return TerrainOutput(origin=origin, geometries=[geom])
+
+
+@dataclass(kw_only=True)
+class CReFConcentricPlatformTerrainCfg(SubTerrainCfg):
+  """Omni-directional square tile with a concentric raised platform ring.
+
+  Spawns at z=0 on the central ``platform_size x platform_size`` square surrounded
+  by a raised ring of width ``ring_width`` and height ``platform_height_range``,
+  followed by a z=0 outer landing — training both step-up and step-down in every
+  direction.
+  """
+
+  platform_height_range: tuple[float, float] = (0.05, 0.40)
+  """Min/max raised platform height (m), interpolated linearly by difficulty."""
+  ring_width: float = 1.5
+  """Radial width (m) of the concentric raised platform ring."""
+  tile_size: float = TILE_SIZE
+  """Active square obstacle tile size (m)."""
+  tile_spacing: float = TILE_SPACING
+  """Flat connector strip width (m) along +X and +Y borders."""
+  platform_size: float = PLATFORM_SIZE
+  """Central flat spawn platform side length (m)."""
+  floor_depth: float = 0.5
+  """Solid floor thickness (m) below z=0."""
+
+  def function(
+    self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator
+  ) -> TerrainOutput:
+    del rng
+    body = spec.body("terrain")
+    height = self.platform_height_range[0] + difficulty * (
+      self.platform_height_range[1] - self.platform_height_range[0]
+    )
+    center = 0.5 * self.tile_size
+    r_in = 0.5 * self.platform_size
+    r_out = min(r_in + self.ring_width, center)
+
+    geometries: list[TerrainGeometry] = [
+      add_box_xy(
+        body,
+        (0.0, 0.0),
+        (self.tile_size, self.tile_size),
+        -self.floor_depth,
+        0.0,
+        _FLOOR_GRAY,
+      ),
+    ]
+    if height > 0.0 and r_out > r_in:
+      plat_rgba = brand_ramp(_PLATFORM_GREEN, min(1.0, height / 0.45))
+      geometries.extend(
+        add_square_ring(
+          body,
+          center - r_out,
+          center + r_out,
+          center - r_in,
+          center + r_in,
+          0.0,
+          height,
+          plat_rgba,
+        )
+      )
+
+    geometries.extend(
+      add_tile_connectors(body, self.tile_size, self.tile_spacing, self.floor_depth)
+    )
+    origin = np.array([center, center, 0.0], dtype=np.float64)
     return TerrainOutput(origin=origin, geometries=geometries)

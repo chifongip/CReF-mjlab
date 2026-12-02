@@ -9,12 +9,15 @@ from mjlab.tasks.registry import load_env_cfg
 
 import cref_mjlab.tasks  # noqa: F401
 from cref_mjlab.mdp.rewards import (
+  FeetAirTimeReward,
   FootImpactAccReward,
+  FootImpactVelReward,
   fcqr_foothold_penalty,
-  foot_impact_vel_penalty,
   foot_slip_penalty,
   foot_vertical_contact_mask,
   stumble_penalty,
+  torso_ang_vel_xy_l2,
+  torso_orientation_exp,
 )
 
 
@@ -32,16 +35,37 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
 
   class _MockAsset:
     def __init__(self, vel_w: torch.Tensor) -> None:
-      self.data = SimpleNamespace(body_link_lin_vel_w=vel_w)
+      self.data = SimpleNamespace(
+        body_link_lin_vel_w=vel_w,
+        body_link_quat_w=torch.tensor(
+          [
+            [[1.0, 0.0, 0.0, 0.0]],  # upright torso
+            [[0.9238795, 0.3826834, 0.0, 0.0]],  # 45 deg roll tilt
+          ]
+        ),
+        body_link_ang_vel_w=torch.tensor(
+          [
+            [[0.0, 0.0, 2.0]],  # pure yaw -> 0 xy penalty
+            [[1.0, 0.0, 0.0]],  # 1 rad/s roll -> 1.0 xy penalty
+          ]
+        ),
+        joint_pos=torch.tensor([[0.0], [0.5]]),
+      )
 
     def find_bodies(self, names, preserve_order=True):
-      del names, preserve_order
+      del preserve_order
+      if tuple(names) == ("torso_link",):
+        return [0], ("torso_link",)
       return [0, 1], ("left_ankle_roll_link", "right_ankle_roll_link")
+
+    def find_joints(self, names, preserve_order=True):
+      del names, preserve_order
+      return [0], ("waist_yaw_joint",)
 
   vel_w = torch.tensor(
     [
-      [[0.0, 0.0, -2.0], [0.0, 0.0, -3.0]],  # pure vertical velocity -> 0 slip
-      [[0.3, 0.4, -1.5], [1.0, 0.0, 0.0]],  # foot 0 in contact at speed 0.5 -> 0.5 slip
+      [[0.0, 0.0, -2.0], [0.0, 0.0, -3.0]],  # foot 0 in contact at 3D speed 2.0
+      [[0.3, 0.4, -1.2], [1.0, 0.0, 0.0]],  # foot 0 in contact at 3D speed 1.3
     ]
   )
   local_offsets = torch.tensor([[0.0, 0.0, 1.2], [0.5, 0.0, 1.2]])
@@ -70,8 +94,16 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
     },
   )
 
+  # Table I foot slip uses 3D foot speed ||v_xyz^f|| during ||F^f|| > 5 N contact.
   slip = foot_slip_penalty(mock_env)  # type: ignore[arg-type]
-  assert torch.allclose(slip, torch.tensor([0.0, 0.5]), atol=1e-6)
+  assert torch.allclose(slip, torch.tensor([2.0, 1.3]), atol=1e-6)
+
+  # Torso uprightness + waist yaw alignment and torso roll/pitch angular velocity.
+  torso_ori = torso_orientation_exp(mock_env, sigma=0.05)  # type: ignore[arg-type]
+  assert torso_ori[0] == pytest.approx(1.0, abs=1e-5)
+  assert torso_ori[1] < 0.01  # 45 deg roll + 0.5 rad waist yaw strongly penalized
+  torso_ang = torso_ang_vel_xy_l2(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(torso_ang, torch.tensor([0.0, 1.0]), atol=1e-5)
 
   # Noise case on second foot of env 1 must NOT trigger stumble when alone.
   noise_force = torch.tensor([[[0.2, 0.0, -0.01], [0.0, 0.0, -300.0]], [[100.0, 0.0, -10.0], [0.0, 0.0, 0.0]]])
@@ -85,17 +117,51 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   # Env 1: foot 0 in contact has ray 0 at z=0.25 -> penalty 1.
   assert torch.allclose(fcqr, torch.tensor([0.0, 1.0]))
 
-  impact_v = foot_impact_vel_penalty(mock_env, v_0=0.5)  # type: ignore[arg-type]
-  assert torch.allclose(impact_v, torch.tensor([1.5, 1.0]))
+  # Pre-impact FootImpactVelReward: step 0 in air at vz=-1.5, step 1 lands with post-impact vz=0.
+  iv_cfg = SimpleNamespace(params={"sensor_name": "feet_ground_contact", "v_0": 0.5, "force_threshold": 1.0})
+  iv_term = FootImpactVelReward(iv_cfg, mock_env)  # type: ignore[arg-type]
+  mock_env.scene["feet_ground_contact"].data.force = torch.zeros(2, 2, 3)
+  mock_env.scene["robot"].data.body_link_lin_vel_w = torch.tensor(
+    [[[0.0, 0.0, -1.5], [0.0, 0.0, -0.2]], [[0.0, 0.0, -0.3], [0.0, 0.0, -2.0]]]
+  )
+  assert torch.allclose(iv_term(mock_env), torch.zeros(2))  # in air -> 0
+  # Touchdown on both feet with post-impact vz=0: pre-impact excess is [1.0, 1.5].
+  mock_env.scene["feet_ground_contact"].data.force = torch.tensor(
+    [[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]], [[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]]
+  )
+  mock_env.scene["robot"].data.body_link_lin_vel_w = torch.zeros(2, 2, 3)
+  assert torch.allclose(iv_term(mock_env), torch.tensor([1.0, 1.5]), atol=1e-6)
+  # Sustained contact at vz=0 -> 0.
+  assert torch.allclose(iv_term(mock_env), torch.zeros(2))
 
+  # Force-filtered FeetAirTimeReward ignores sub-1 N micro-contact chatter.
+  at_cfg = SimpleNamespace(params={"sensor_name": "feet_ground_contact", "threshold_s": 0.5, "force_threshold": 1.0})
+  at_term = FeetAirTimeReward(at_cfg, mock_env)  # type: ignore[arg-type]
+  # Step 0: both planted.
+  assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  # Steps 1..5: foot 0 in air with 0.3 N chatter (< 1.0 N threshold) -> accumulates 5 * 0.02 = 0.10 s.
+  mock_env.scene["feet_ground_contact"].data.force = torch.tensor(
+    [[[0.0, 0.0, -0.3], [0.0, 0.0, -200.0]], [[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]]
+  )
+  for _ in range(5):
+    assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  # Step 6: foot 0 lands with -200 N -> (0.5 - 0.10) = 0.40 on env 0.
+  mock_env.scene["feet_ground_contact"].data.force = torch.tensor(
+    [[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]], [[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]]
+  )
+  assert torch.allclose(at_term(mock_env), torch.tensor([0.40, 0.0]), atol=1e-6)
+
+  # Restore vel_w & force for FootImpactAccReward check.
+  mock_env.scene["robot"].data.body_link_lin_vel_w = vel_w
+  mock_env.scene["feet_ground_contact"].data.force = force
   acc_cfg = SimpleNamespace(params={"sensor_name": "feet_ground_contact", "a_0": 25.0})
   acc_term = FootImpactAccReward(acc_cfg, mock_env)  # type: ignore[arg-type]
   acc_first = acc_term(mock_env)  # first step skips diff
   assert torch.allclose(acc_first, torch.zeros(2))
-  # Next step changes v_z from -2.0 to 0.0 -> |a_z| = 100 > 25 -> excess = 75 on foot 0.
+  # Next step changes v_z from [-2.0, -1.2] to 0.0 -> |a_z| = [100, 60] > 25 -> excess = [75, 35].
   mock_env.scene["robot"].data.body_link_lin_vel_w = torch.zeros(2, 2, 3)
   acc_second = acc_term(mock_env)
-  assert torch.allclose(acc_second, torch.tensor([75.0, 50.0]))
+  assert torch.allclose(acc_second, torch.tensor([75.0, 35.0]), atol=1e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")
@@ -111,12 +177,14 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "lin_vel_tracking",
     "ang_vel_tracking",
     "orientation",
+    "torso_orientation",
     "feet_contact",
     "feet_y_distance",
     "foothold_placement",
     "base_height",
     "lin_vel_z",
     "ang_vel_xy",
+    "torso_ang_vel_xy",
     "joint_vel",
     "action_rate",
     "action_smoothness",

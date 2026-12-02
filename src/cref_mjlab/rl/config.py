@@ -16,7 +16,7 @@ class CReFActorCfg(RslRlModelCfg):
   class_name: str = "cref_mjlab.rl.actor:CReFActorModel"
   hidden_dims: Tuple[int, ...] = (256, 128)
   activation: str = "elu"
-  obs_normalization: bool = False
+  obs_normalization: bool = True
   distribution_cfg: dict | None = field(
     default_factory=lambda: {
       "class_name": "GaussianDistribution",
@@ -81,7 +81,7 @@ class CReFRunnerCfg(RslRlOnPolicyRunnerCfg):
     default_factory=lambda: RslRlModelCfg(
       hidden_dims=(512, 256, 128),
       activation="elu",
-      obs_normalization=False,
+      obs_normalization=True,
       class_name="MLPModel",
     )
   )

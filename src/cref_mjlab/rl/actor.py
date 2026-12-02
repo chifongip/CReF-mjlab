@@ -274,20 +274,6 @@ class CReFActorModel(MLPModel):
   def _get_latent_dim(self) -> int:
     return self.latent_dim
 
-  def _fuse_multimodal(
-    self, proprio_norm: torch.Tensor, depth: torch.Tensor, v_hat: torch.Tensor
-  ) -> torch.Tensor:
-    z_d = self.depth_tokenizer(self._prepare_depth_for_conv(depth))  # [M, N, d]
-    v_in = v_hat.detach() if self.detach_estimator else v_hat
-    e_p = self.proprio_tokenizer(proprio_norm, v_in)  # [M, d]
-    if self.cross_attn is not None:
-      x_t = self.cross_attn(e_p, z_d)
-    else:
-      assert self.depth_ln_ablation is not None
-      e_d = self.depth_ln_ablation(z_d).mean(dim=1)
-      x_t = torch.cat([e_p, e_d], dim=-1)
-    return self.fusion(x_t)
-
   def _forward_step_stateless(
     self,
     proprio: torch.Tensor,
