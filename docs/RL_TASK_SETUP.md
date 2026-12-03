@@ -36,7 +36,7 @@ Primary configuration sources:
 | Episode length (`episode_length_s`) | `20.0 s` | `1000` control steps per episode |
 | Default `num_envs` | `4096` | Training default (overridable via `--env.scene.num-envs`) |
 | `env_spacing` | `2.5 m` | Used for plane terrains; generator uses grid origins |
-| `nconmax` | `64` | MuJoCo-Warp max contacts per world (calibrated capsule collision model) |
+| `nconmax` | `96` | MuJoCo-Warp max contacts per world (33-primitive capsule collision model including 7 capsules/foot) |
 | `nccdmax` | `4` | MuJoCo-Warp max convex collision contacts per world |
 | `contact_sensor_maxmatch` | `64` | MuJoCo-Warp contact match buffer |
 | `ccd_iterations` | `50` | MuJoCo convex collision iterations |
@@ -47,6 +47,9 @@ Primary configuration sources:
 ## 3. Robot Hardware & Action Space
 
 - **Robot model**: Unitree G1 29-DoF (`g1_29dof_rev_1_0.urdf`, SHA-256 verified), initialized at `pos = (0.0, 0.0, 0.8)`, `quat_xyzw = (0.0, 0.0, 0.0, 1.0)`.
+- **Collision model**: 33 analytic primitives in `group = 3` matching `unitree_g1/xmls/g1.xml` (`contype = 1`, `conaffinity = 1`, with 4 contact excludes: `pelvis`–`{left,right}_hip_roll_link` and `{left,right}_elbow_link`–`{left,right}_wrist_pitch_link`):
+  - **Body/limb (19 geoms, `condim = 1`, `priority = 0`)**: `pelvis_collision` & `head_collision` spheres, plus capsules for `torso_collision`, `{left,right}_{hip,thigh,shin,linkage_brace,shoulder_yaw,elbow_yaw,wrist,hand}_collision`.
+  - **Feet (14 geoms, `condim = 3`, `priority = 1`, default `friction = 0.6`)**: 7 sole capsules per foot (`{left,right}_foot[1-7]_collision`, `radius = 0.01 m`, centered at `z = -0.025 m` so sole plane sits at `z = -0.035 m`).
 - **Actuators**: All 29 joints use `BuiltinMotorActuatorCfg` with `effort_limits_nm`, `joint_armature`, and `soft_joint_pos_limit_factor = 0.95` from `g1_model.json`.
 - **Policy action space (`lower_body_pos`, `G1LowerBodyPdAction`)**: **$n_a = 15$ DoFs** (`lower_body_joint_names`: 12 leg joints + 3 waist joints).
 - **Action parameterization**:
@@ -74,7 +77,7 @@ Primary configuration sources:
 | :--- | :--- | :--- | :--- |
 | `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.664463, 0.241845, -0.241845, -0.664463)` (`50°` downward pitch, Sec. III.A) | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0, 3)` (terrain group `0` + calibrated analytic robot capsule/sphere self-occlusion in group `3`, matching Section II.D) |
 | `terrain_scan` | `RayCastSensorCfg` | `robot/pelvis`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.6, 1.0), resolution=0.1, offset=(0.2, 0.0), z_offset=1.0)` (`17 × 11 = 187` rays), `max_distance=6.0`, terrain only (`group 0`) |
-| `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.035, 0, -0.03)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`) |
+| `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.04, 0, -0.035)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`) |
 | `feet_ground_contact` | `ContactSensorCfg` | `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain` | `fields=("found", "force")`, `reduce="netforce"` (world frame, vertical ground load via `|F_z|`), `num_slots=1` |
 
 ---
@@ -183,7 +186,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | `reset_base` | `reset` | `reset_root_state_uniform` | `x, y ∈ [-0.6, 0.6] m`, `z ∈ [0.0, 0.02] m`, `yaw ∈ [-pi, pi] rad` |
 | `reset_robot_joints` | `reset` | `reset_joints_by_offset` | `position_range = (-0.05, 0.05) rad`, `velocity_range = (0.0, 0.0)` |
 | `push_robot` | `interval` (`5.0–10.0 s`) | `push_by_setting_velocity` | `v_x, v_y ∈ [-0.4, 0.4] m/s`, `v_z ∈ [-0.2, 0.2] m/s`, `roll, pitch ∈ [-0.3, 0.3] rad/s`, `yaw ∈ [-0.4, 0.4] rad/s` |
-| `foot_friction` | `startup` | `dr.geom_friction` | `r"^(left\|right)_foot_collision_\d+$"`, `operation="abs"`, `ranges=(0.4, 1.2)`, `shared_random=True` |
+| `foot_friction` | `startup` | `dr.geom_friction` | `r"^(left\|right)_foot[1-7]_collision$"`, `operation="abs"`, `ranges=(0.4, 1.2)`, `shared_random=True` |
 | `base_inertia` | `startup` | `dr.pseudo_inertia` | `torso_link`: `alpha_range=(-0.08, 0.08)` (mass/inertia scale $e^{2\alpha} \in [0.852, 1.174]$), COM shifts `t1, t2 ∈ [-0.025, 0.025] m`, `t3 ∈ [-0.03, 0.03] m` |
 
 *(Plus proprioceptive uniform observation noise in Section 5; zero synthetic depth corruption per Section II.D of the paper.)*

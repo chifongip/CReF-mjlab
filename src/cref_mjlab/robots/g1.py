@@ -40,9 +40,10 @@ ANKLE_X_JOINT_NAMES: tuple[str, ...] = (
 TARGET_BASE_HEIGHT: float = 0.75
 TARGET_FEET_Y_DISTANCE: float = 0.24
 
-# Geometric center of the 4 foot collision spheres in ankle_roll_link frame:
-# spheres at x in {-0.05, 0.12}, y in {-0.03, 0.03}, z = -0.03.
-FOOT_CENTER_OFFSET: tuple[float, float, float] = (0.035, 0.0, -0.03)
+# Geometric center of the 7 foot collision capsules in ankle_roll_link frame
+# (matching left_foot/right_foot site in unitree_g1/xmls/g1.xml; capsules at z = -0.025
+# with radius 0.01 place the sole plane at z = -0.035).
+FOOT_CENTER_OFFSET: tuple[float, float, float] = (0.04, 0.0, -0.035)
 
 # Forward-facing torso depth camera at 50 deg downward pitch (CReF Sec. III.A):
 # optical axis (-Z_cam) = [cos(50 deg), 0, -sin(50 deg)] = [0.642788, 0.0, -0.766044].
@@ -142,38 +143,75 @@ def _collapse_fixed_leaf_links(urdf: ET.Element) -> None:
     urdf.remove(joint)
 
 
-# Calibrated primitive collision capsules/spheres (matching g1_29dof_torsobase_popsicle.xml
-# geometry in identical pelvis-base link frames) replacing the 24 high-poly STL collision
-# meshes for fast physics contacts and CReF Section II.D ray-capsule depth self-occlusion.
-_PRIMITIVE_COLLISION_GEOMS: tuple[
+# Collision primitives matching AMP_mjlab/src/assets/robots/unitree_g1/xmls/g1.xml
+# (19 body/limb capsules & spheres + 14 foot capsules, replacing all URDF collision geoms)
+# for accurate sole contact geometry, fast GPU physics, and CReF Sec. II.D depth self-occlusion.
+_BODY_COLLISION_GEOMS: tuple[
   tuple[
     str,
+    str,
     mujoco.mjtGeom,
-    tuple[float, float, float],
-    tuple[float, float, float, float],
-    tuple[float, float, float],
+    float,
+    tuple[float, float, float] | None,
+    tuple[float, float, float, float, float, float] | None,
   ],
   ...,
 ] = (
-  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.005, 0.0, 0.22), (0.707105, 0.707108, 0.0, 0.0), (0.073, 0.032, 0.0)),
-  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.005, 0.0, 0.13), (0.707105, 0.707108, 0.0, 0.0), (0.070, 0.028, 0.0)),
-  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.005, 0.0, 0.06), (0.707105, 0.707108, 0.0, 0.0), (0.065, 0.020, 0.0)),
-  ("torso_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.010, 0.0, 0.415), (0.0, 1.0, 0.0, 0.0), (0.068, 0.005, 0.0)),
-  ("pelvis", mujoco.mjtGeom.mjGEOM_SPHERE, (0.0, 0.0, -0.08), (1.0, 0.0, 0.0, 0.0), (0.070, 0.0, 0.0)),
-  ("left_hip_roll_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
-  ("right_hip_roll_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
-  ("left_knee_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
-  ("right_knee_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.02, 0.0, -0.10), (1.0, 0.0, 0.0, 0.0), (0.050, 0.100, 0.0)),
-  ("left_shoulder_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.0, 0.0, -0.015), (0.0, 1.0, 0.0, 0.0), (0.035, 0.065, 0.0)),
-  ("right_shoulder_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.0, 0.0, -0.015), (0.0, 1.0, 0.0, 0.0), (0.035, 0.065, 0.0)),
-  ("left_elbow_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.055, 0.0, -0.01), (0.707105, 0.0, -0.707108, 0.0), (0.035, 0.065, 0.0)),
-  ("right_elbow_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.055, 0.0, -0.01), (0.707105, 0.0, -0.707108, 0.0), (0.035, 0.065, 0.0)),
-  ("left_wrist_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.075, 0.0, 0.0), (0.707105, 0.0, -0.707108, 0.0), (0.050, 0.025, 0.0)),
-  ("right_wrist_yaw_link", mujoco.mjtGeom.mjGEOM_CAPSULE, (0.075, 0.0, 0.0), (0.707105, 0.0, -0.707108, 0.0), (0.050, 0.025, 0.0)),
+  ("pelvis", "pelvis_collision", mujoco.mjtGeom.mjGEOM_SPHERE, 0.07, (0.0, 0.0, -0.08), None),
+  ("left_hip_roll_link", "left_hip_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.06, None, (0.02, 0.0, 0.0, 0.02, 0.0, -0.08)),
+  ("left_hip_yaw_link", "left_thigh_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.055, None, (0.0, 0.0, -0.03, -0.06, 0.0, -0.17)),
+  ("left_knee_link", "left_shin_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.045, None, (0.01, 0.0, 0.0, 0.01, 0.0, -0.15)),
+  ("left_knee_link", "left_linkage_brace_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.03, None, (0.01, 0.0, -0.2, 0.01, 0.0, -0.28)),
+  ("right_hip_roll_link", "right_hip_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.06, None, (0.02, 0.0, 0.0, 0.02, 0.0, -0.08)),
+  ("right_hip_yaw_link", "right_thigh_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.055, None, (0.0, 0.0, -0.03, -0.06, 0.0, -0.17)),
+  ("right_knee_link", "right_shin_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.045, None, (0.01, 0.0, 0.0, 0.01, 0.0, -0.15)),
+  ("right_knee_link", "right_linkage_brace_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.03, None, (0.01, 0.0, -0.2, 0.01, 0.0, -0.28)),
+  ("torso_link", "torso_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.09, None, (0.01, 0.0, 0.08, 0.01, 0.0, 0.2)),
+  ("torso_link", "head_collision", mujoco.mjtGeom.mjGEOM_SPHERE, 0.06, (0.0, 0.0, 0.43), None),
+  ("left_shoulder_yaw_link", "left_shoulder_yaw_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (0.0, 0.0, -0.08, 0.0, 0.0, 0.05)),
+  ("left_elbow_link", "left_elbow_yaw_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (-0.01, 0.0, -0.01, 0.08, 0.0, -0.01)),
+  ("left_wrist_pitch_link", "left_wrist_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (-0.01, 0.0, 0.0, 0.06, 0.0, 0.0)),
+  ("left_wrist_yaw_link", "left_hand_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (0.07, 0.0, 0.0, 0.15, -0.02, 0.0)),
+  ("right_shoulder_yaw_link", "right_shoulder_yaw_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (0.0, 0.0, -0.08, 0.0, 0.0, 0.05)),
+  ("right_elbow_link", "right_elbow_yaw_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (-0.01, 0.0, -0.01, 0.08, 0.0, -0.01)),
+  ("right_wrist_pitch_link", "right_wrist_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (-0.01, 0.0, 0.0, 0.06, 0.0, 0.0)),
+  ("right_wrist_yaw_link", "right_hand_collision", mujoco.mjtGeom.mjGEOM_CAPSULE, 0.035, None, (0.07, 0.0, 0.0, 0.15, 0.02, 0.0)),
+)
+
+_FOOT_CAPSULE_RADIUS: float = 0.01
+_FOOT_COLLISION_GEOMS: tuple[
+  tuple[str, str, tuple[float, float, float, float, float, float]],
+  ...,
+] = (
+  ("left_ankle_roll_link", "left_foot1_collision", (0.1, -0.026, -0.025, 0.05, -0.027, -0.025)),
+  ("left_ankle_roll_link", "left_foot2_collision", (-0.044, -0.018, -0.025, 0.123, -0.018, -0.025)),
+  ("left_ankle_roll_link", "left_foot3_collision", (-0.052, -0.01, -0.025, 0.13, -0.01, -0.025)),
+  ("left_ankle_roll_link", "left_foot4_collision", (-0.054, 0.0, -0.025, 0.132, 0.0, -0.025)),
+  ("left_ankle_roll_link", "left_foot5_collision", (-0.052, 0.01, -0.025, 0.13, 0.01, -0.025)),
+  ("left_ankle_roll_link", "left_foot6_collision", (-0.044, 0.018, -0.025, 0.123, 0.018, -0.025)),
+  ("left_ankle_roll_link", "left_foot7_collision", (0.1, 0.026, -0.025, 0.05, 0.026, -0.025)),
+  ("right_ankle_roll_link", "right_foot1_collision", (0.1, -0.026, -0.025, 0.05, -0.026, -0.025)),
+  ("right_ankle_roll_link", "right_foot2_collision", (-0.044, -0.018, -0.025, 0.123, -0.018, -0.025)),
+  ("right_ankle_roll_link", "right_foot3_collision", (-0.052, -0.01, -0.025, 0.13, -0.01, -0.025)),
+  ("right_ankle_roll_link", "right_foot4_collision", (-0.054, 0.0, -0.025, 0.132, 0.0, -0.025)),
+  ("right_ankle_roll_link", "right_foot5_collision", (-0.052, 0.01, -0.025, 0.13, 0.01, -0.025)),
+  ("right_ankle_roll_link", "right_foot6_collision", (-0.044, 0.018, -0.025, 0.123, 0.018, -0.025)),
+  ("right_ankle_roll_link", "right_foot7_collision", (0.1, 0.026, -0.025, 0.05, 0.026, -0.025)),
+)
+
+_CONTACT_EXCLUDES: tuple[tuple[str, str], ...] = (
+  ("left_elbow_link", "left_wrist_pitch_link"),
+  ("right_elbow_link", "right_wrist_pitch_link"),
+  ("pelvis", "right_hip_roll_link"),
+  ("pelvis", "left_hip_roll_link"),
 )
 
 
-def build_g1_spec(*, contact_priority: int = 0) -> mujoco.MjSpec:
+def build_g1_spec(
+  *,
+  contact_priority: int = 1,
+  enable_self_collisions: bool = True,
+) -> mujoco.MjSpec:
   """Build Unitree G1 29-DoF MuJoCo spec from the pinned local URDF."""
   urdf_path = ASSET_ROOT / "robots" / G1_MODEL["urdf_file"]
   source = urdf_path.read_bytes()
@@ -193,52 +231,55 @@ def build_g1_spec(*, contact_priority: int = 0) -> mujoco.MjSpec:
   spec = mujoco.MjSpec.from_string(ET.tostring(urdf, encoding="unicode"))
   spec.body("pelvis").add_freejoint(name="floating_base_joint")
 
-  # Replace the 24 high-poly STL collision meshes with calibrated primitive capsules/spheres
-  # while preserving the 8 foot collision spheres and 4 shoulder capsules verbatim.
-  mesh_collision_geoms = [
-    geom
-    for geom in spec.geoms
-    if geom.contype and geom.type == mujoco.mjtGeom.mjGEOM_MESH
-  ]
-  for geom in mesh_collision_geoms:
+  # Remove all URDF collision geoms (STL meshes, shoulder cylinders, and foot spheres)
+  # and replace them with the calibrated primitive capsules/spheres from unitree_g1/xmls/g1.xml.
+  for geom in [geom for geom in spec.geoms if geom.contype]:
     spec.delete(geom)
 
-  for body_name, geom_type, pos, quat, size in _PRIMITIVE_COLLISION_GEOMS:
+  conaffinity = 1 if enable_self_collisions else 0
+  # Place all robot collision geoms in group 3 so group 0 stays strictly terrain-only
+  # for raycasts, while cam_front_depth includes group 3 for capsule self-occlusion.
+  for body_name, geom_name, geom_type, radius, pos, fromto in _BODY_COLLISION_GEOMS:
+    geom_kwargs: dict[str, object] = {
+      "name": geom_name,
+      "type": geom_type,
+      "size": (radius, 0.0, 0.0),
+      "contype": 1,
+      "conaffinity": conaffinity,
+      "condim": 1,
+      "priority": 0,
+      "group": 3,
+    }
+    if pos is not None:
+      geom_kwargs["pos"] = pos
+    if fromto is not None:
+      geom_kwargs["fromto"] = fromto
+    spec.body(body_name).add_geom(**geom_kwargs)
+
+  for body_name, geom_name, fromto in _FOOT_COLLISION_GEOMS:
     spec.body(body_name).add_geom(
-      type=geom_type,
-      pos=pos,
-      quat=quat,
-      size=size,
+      name=geom_name,
+      type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+      size=(_FOOT_CAPSULE_RADIUS, 0.0, 0.0),
+      fromto=fromto,
       contype=1,
-      conaffinity=0,
+      conaffinity=conaffinity,
+      condim=3,
+      priority=contact_priority,
+      friction=(0.6, 0.005, 0.0001),
       group=3,
     )
 
-  # Add foot-center sites and name foot collision geoms for domain randomization.
+  for body1, body2 in _CONTACT_EXCLUDES:
+    spec.add_exclude(bodyname1=body1, bodyname2=body2)
+
+  # Add foot-center sites for foothold point-cloud raycasts and touchdown geometry.
   for side in ("left", "right"):
-    ankle_body = spec.body(f"{side}_ankle_roll_link")
-    ankle_body.add_site(
+    spec.body(f"{side}_ankle_roll_link").add_site(
       name=f"{side}_foot_center",
       pos=FOOT_CENTER_OFFSET,
       size=(0.01, 0.01, 0.01),
     )
-    col_idx = 0
-    for geom in ankle_body.geoms:
-      if geom.contype:
-        if not geom.name:
-          geom.name = f"{side}_foot_collision_{col_idx}"
-        col_idx += 1
-
-  for geom in spec.geoms:
-    if geom.contype:
-      # Place all robot collision geoms in group 3 so group 0 stays strictly terrain-only
-      # for raycasts, while cam_front_depth can include group 3 for capsule self-occlusion.
-      geom.group = 3
-      # Ground affinity enables robot-terrain pairs and excludes self-collisions.
-      geom.conaffinity = 0
-      geom.priority = contact_priority
-      if geom.type == mujoco.mjtGeom.mjGEOM_CYLINDER:
-        geom.type = mujoco.mjtGeom.mjGEOM_CAPSULE
 
   return spec
 

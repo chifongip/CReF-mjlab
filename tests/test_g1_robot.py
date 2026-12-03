@@ -50,23 +50,34 @@ def test_g1_urdf_sha256_and_spec_kinematics() -> None:
   assert rel_height == pytest.approx(TARGET_BASE_HEIGHT, abs=0.01)
   assert feet_y == pytest.approx(TARGET_FEET_Y_DISTANCE, abs=0.01)
 
-  # Check foot center sites & named foot collision geoms exist.
+  # Check foot center sites & all 7 named foot capsule collision geoms per side.
   for side in ("left", "right"):
     sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"{side}_foot_center")
     assert sid >= 0
-    foot_geoms = [
-      model.geom(i).name
-      for i in range(model.ngeom)
-      if model.geom(i).name.startswith(f"{side}_foot_collision_")
+    foot_geom_ids = [
+      mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"{side}_foot{idx}_collision")
+      for idx in range(1, 8)
     ]
-    assert len(foot_geoms) == 4
+    assert all(gid >= 0 for gid in foot_geom_ids)
+    for gid in foot_geom_ids:
+      assert model.geom_type[gid] == mujoco.mjtGeom.mjGEOM_CAPSULE
+      assert model.geom_size[gid, 0] == pytest.approx(0.01, abs=1e-6)
+      assert int(model.geom_condim[gid]) == 3
+      assert int(model.geom_priority[gid]) == 1
 
-  # All robot collision geoms must be analytic primitives in group 3 (zero STL collision meshes
-  # and zero robot geoms in group 0, keeping group 0 strictly terrain-only for raycasts).
+  # Expect 33 analytic primitive collision geoms (19 body/limb + 14 foot capsules) and 4 excludes,
+  # all in group 3 with zero STL collision meshes and zero visual geoms in terrain group 0.
+  collision_geoms = [i for i in range(model.ngeom) if model.geom_contype[i]]
+  assert len(collision_geoms) == 33
+  assert model.nexclude == 4
+  assert data.ncon == 0
   for i in range(model.ngeom):
     if model.geom_contype[i]:
       assert int(model.geom_group[i]) == 3
-      assert model.geom_type[i] != mujoco.mjtGeom.mjGEOM_MESH
+      assert int(model.geom_type[i]) in (
+        int(mujoco.mjtGeom.mjGEOM_CAPSULE),
+        int(mujoco.mjtGeom.mjGEOM_SPHERE),
+      )
     else:
       assert int(model.geom_group[i]) != 0
 

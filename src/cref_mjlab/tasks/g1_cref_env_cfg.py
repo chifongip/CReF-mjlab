@@ -379,7 +379,7 @@ def make_g1_cref_env_cfg(
       func=dr.geom_friction,
       params={
         "asset_cfg": SceneEntityCfg(
-          "robot", geom_names=(r"^(left|right)_foot_collision_\d+$",)
+          "robot", geom_names=(r"^(left|right)_foot[1-7]_collision$",)
         ),
         "operation": "abs",
         "ranges": (0.4, 1.2),
@@ -441,7 +441,7 @@ def make_g1_cref_env_cfg(
     terminations=terminations,
     curriculum=curriculum,
     sim=SimulationCfg(
-      nconmax=64,
+      nconmax=96,
       nccdmax=4,
       contact_sensor_maxmatch=64,
       mujoco=MujocoCfg(

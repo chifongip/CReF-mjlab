@@ -38,7 +38,7 @@ Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoi
 | Actuator PD & Limits | X2 motors (120 N·m peak) | `kp`, `kd`, `effort_limits_nm`, `joint_armature`, `joint_velocity_limits`, `soft_limit_factor = 0.95`, `action_scale = 0.25` | Directly from `g1_model.json` (applied to all 29 joints; upper 14 hold $q_0$) |
 | `Base height` target $h^*$ | `0.55 m` | **`0.75 m`** (`pelvis_z - ankle_roll_z`) | Fixed G1 target base height above supporting feet |
 | `Feet y distance` target $d_y^*$ | `0.27 m` | **`0.24 m`** (`|y_left - y_right|`) | Fixed G1 target lateral foot spacing |
-| Foot Geometric Center | X2 foot center | `(+0.035, 0.0, -0.03)` in `ankle_roll_link` frame | Center of G1's 4 contact spheres (`x ∈ [-0.05, 0.12]`, `y ∈ [-0.03, 0.03]`, `z = -0.03`) |
+| Foot Geometric Center | X2 foot center | `(+0.04, 0.0, -0.035)` in `ankle_roll_link` frame | Sole-plane center of G1's 7 foot capsules (`radius = 0.01`, `z = -0.025`, matching `left_foot`/`right_foot` site in `g1.xml`) |
 | Depth Camera Mount | D435i at $50^\circ$ pitch | **`cam_front_depth`** on `torso_link`: `pos=(0.15, 0.06, 0.02)`, **`50°` downward pitch** `quat=(0.664463, 0.241845, -0.241845, -0.664463)`, `fovy=69.00°` | Matches CReF Sec. III.A (`50°` downward optical axis `-Z = [0.6428, 0.0, -0.7660]`) |
 
 ### 2.3 Baseline Design Decisions — Finalized
