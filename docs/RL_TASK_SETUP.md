@@ -120,11 +120,11 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | Term Name | Expression / Implementation | Weight | Key Constants / Notes |
 | :--- | :--- | :---: | :--- |
 | `lin_vel_tracking` | $\exp(-(\mathbb{I}_s \|e_v\|_1 + (1-\mathbb{I}_s)\|e_v\|_2^2)/\sigma_v)$ | `2.5` | $\sigma_v = 0.25$, $v_s = 0.2\text{ m/s}$ |
-| `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `1.5` | $\sigma_\omega = 0.25$ |
+| `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `2.5` | $\sigma_\omega = 0.25$ (G1-calibrated from `1.5` to prevent circling bias) |
 | `orientation` | $\exp(-10 \|r_{xy}^{\text{grav}}\|_2)$ | `1.0` | Pelvis projected gravity XY norm |
 | `torso_orientation` | $\exp(-(\|r_{xy}^{\text{grav, torso}}\|_2^2 + q_{\text{waist\_yaw}}^2)/0.05)$ | `1.0` | G1 `torso_link` uprightness + `waist_yaw_joint` alignment (from `RPL-mjlab`) |
 | `feet_contact` | $\mathbb{I}_{\text{stand}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | $u_s = 0.1\text{ m/s}$, 10-step (`0.2 s`) single-foot history with 2-step OR `contact_filt` on `|F_z| > 1 N` |
-| `feet_swing_clearance` | $\mathbb{I}_{\text{moving}}\mathbb{I}_{\text{single}}\operatorname{clamp}(z^{\text{swing}} - z^{\text{stance}}, 0, h)/h$ | `0.5` | G1 dense single-support clearance (`FeetSwingClearanceReward`), `h = 0.10 m`, 2-step OR `contact_filt` on `|F_z| > 1 N` |
+| `feet_swing_clearance` | $\mathbb{I}_{\text{moving}}\mathbb{I}_{\text{single}}\mathbb{I}(T_{\text{air}} \le 0.5)\operatorname{clamp}(z^{\text{swing}} - z^{\text{stance}}, 0, h)/h$ | `0.5` | G1 dense single-support clearance (`FeetSwingClearanceReward`), `h = 0.10 m`, `max_air_time_s = 0.5 s`, 2-step OR `contact_filt` on `|F_z| > 1 N` |
 | `feet_y_distance` | $\exp(-10 \|d_y^{\text{feet}} - 0.24\|)$ | `0.1` | Yaw-invariant lateral ankle separation |
 | `foothold_placement` | $\sum_f I_{\text{td}}^f \exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `3.0` | G1-calibrated weight (`s_xz = 0.05 m` kept); replaced by `foothold_fcqr` (`-2.0`, `foot_radius = 0.12 m`) in `CReF-G1-FCQR` |
 | `base_height` | $\exp(-10 \|(z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.75\|)$ (Eq. 5) | `0.8` | Support threshold $|F_z^f| > 1\text{ N}$; zero-contact fallback $\min(z^f)$ |
@@ -134,7 +134,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-3e-4` | 15 controlled lower-body joints (G1-calibrated from `-1e-3`) |
 | `action_rate` | $\|a_t - a_{t-1}\|^2$ | `-0.01` | First-order action difference |
 | `action_smoothness` | $\|a_t - 2a_{t-1} + a_{t-2}\|^2$ | `-0.01` | Second-order action difference |
-| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f (0.5 - T_{\text{air}}^f)$ | `-8.0` | `FeetAirTimeReward`: target air time `0.5 s`, 2-step OR `contact_filt` on `|F_z| > 1 N`, moving-command gate `||u_cmd|| >= 0.1` (G1-calibrated from `-2.5`) |
+| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f ([0.5 - T_{\text{air}}^f]_+ + 0.5[T_{\text{air}}^f - 0.6]_+)$ | `-8.0` | `FeetAirTimeReward`: two-sided `[0.5, 0.6] s` deadband (`overshoot_weight = 0.5`), 2-step OR `contact_filt` on `|F_z| > 1 N`, moving-command gate `||u_cmd|| >= 0.1` |
 | `foot_slip` | $\sum_f \mathbb{I}(\|F^f\| > 5) \|v_{xyz}^f\|$ | `-0.2` | 3D foot slip speed during `> 5 N` contact (Table I) |
 | `foot_impact_acc` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|\dot{v}_z^f\| - a_0]_+$ | `-0.5` | $a_0 = 25.0\text{ m/s}^2$ |
 | `foot_impact_vel` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [v_{\text{imp},z}^f - v_0]_+$ | `-1.5` | `FootImpactVelReward`: $v_0 = 0.5\text{ m/s}$, pre-impact $\max(|v_{z,t-1}^f|, |v_{z,t}^f|)$ at touchdown |
@@ -228,4 +228,4 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
   - Recurrent Fusion: `GRU(128, 256) → Linear(256, 128)` + Highway Gate `Linear(256, 128) + Sigmoid`.
   - Policy Head: MLP `[256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
 - **Asymmetric Critic (`MLPModel`)**: `[512, 256, 128] → 1` (ELU) on `244`-d `critic` observation (`obs_normalization = True`; actor `proprio` also uses `obs_normalization = True`, while `depth` remains `raw / d_max - 0.5`).
-- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, BF16 mixed precision (`use_mixed_precision = True` for the actor visual/multimodal/recurrent backbone, with `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses computed strictly in FP32; overridable via CLI), fused CUDA Adam, exact temporal depth/KV frame deduplication, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.
+- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, BF16 mixed precision (`use_mixed_precision = True` for the actor visual/multimodal/recurrent backbone, with `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses computed strictly in FP32; overridable via CLI), fused CUDA Adam, exact temporal depth/KV frame deduplication, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.002`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.

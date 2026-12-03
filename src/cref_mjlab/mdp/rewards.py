@@ -213,13 +213,16 @@ class FeetSwingClearanceReward(ManagerTermBase):
   """Dense single-support swing foot clearance reward relative to the stance foot.
 
   Rewards lifting the swinging foot toward ``target_height_m`` above the grounded
-  stance foot during single-foot support on moving commands (``||u_cmd|| >= u_s``):
+  stance foot during single-foot support on moving commands (``||u_cmd|| >= u_s``)
+  within ``max_air_time_s``:
 
-      I_moving * I_single * clamp(z_swing - z_stance, 0, h_target) / h_target
+      I_moving * I_single * I(T_air <= max_air_time_s)
+        * clamp(z_swing - z_stance, 0, h_target) / h_target
 
   Applies the same 2-step OR ``contact_filt`` as ``FeetContactReward`` and
   ``FeetAirTimeReward`` so 1-step contact chatter cannot farm clearance reward,
-  and returns 0 during standing, double-support, or two-foot flight.
+  and returns 0 during standing, double-support, two-foot flight, or prolonged
+  one-leg hovering past ``max_air_time_s``.
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
@@ -229,6 +232,7 @@ class FeetSwingClearanceReward(ManagerTermBase):
     self.command_name: str = str(params.get("command_name", "twist"))
     self.u_s: float = float(params.get("u_s", 0.1))
     self.target_height_m: float = float(params.get("target_height_m", 0.10))
+    self.max_air_time_s: float = float(params.get("max_air_time_s", 0.5))
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
     if self.target_height_m <= 0.0:
       raise ValueError("target_height_m must be strictly positive.")
@@ -240,11 +244,15 @@ class FeetSwingClearanceReward(ManagerTermBase):
     self._prev_raw_contact = torch.zeros(
       self.num_envs, 2, dtype=torch.bool, device=self.device
     )
+    self._air_time = torch.zeros(
+      self.num_envs, 2, dtype=torch.float32, device=self.device
+    )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
     self._prev_raw_contact[env_ids] = False
+    self._air_time[env_ids] = 0.0
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
@@ -255,7 +263,14 @@ class FeetSwingClearanceReward(ManagerTermBase):
     in_contact = raw_contact | self._prev_raw_contact
     self._prev_raw_contact.copy_(raw_contact)
 
+    self._air_time = torch.where(
+      in_contact,
+      torch.zeros_like(self._air_time),
+      self._air_time + env.step_dt,
+    )
     single_contact = in_contact.sum(dim=-1) == 1
+    swing_air_time = (self._air_time * (~in_contact).float()).sum(dim=-1)
+    within_duration = swing_air_time <= (self.max_air_time_s + 1e-6)
     feet_z = self.robot.data.body_link_pos_w[:, self.body_ids, 2]  # [B, 2]
     z_stance = (feet_z * in_contact.float()).sum(dim=-1)
     z_swing = (feet_z * (~in_contact).float()).sum(dim=-1)
@@ -267,7 +282,7 @@ class FeetSwingClearanceReward(ManagerTermBase):
     cmd = env.command_manager.get_command(self.command_name)
     assert cmd is not None
     is_moving = (torch.norm(cmd, dim=-1) >= self.u_s).float()
-    return is_moving * single_contact.float() * clearance
+    return is_moving * (single_contact & within_duration).float() * clearance
 
 
 def feet_y_distance_exp(
@@ -348,11 +363,13 @@ def action_smoothness_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 class FeetAirTimeReward(ManagerTermBase):
-  """Contact-filtered air-time shaping at touchdown: sum_f I_first^f * (0.5 - T_air^f) (Table I).
+  """Contact-filtered air-time deadband penalty at touchdown (adapted from Table I).
 
-  Applies a 2-step OR contact filter (``contact | prev_contact`` on ``|F_z| > force_threshold``,
-  matching ``legged_gym`` / ``RPL-mjlab``) so 1-step contact chatter does not prematurely reset
-  swing air time, and gates touchdown evaluation to moving commands (``||u_cmd|| >= u_s``).
+  Evaluates ``sum_f I_first^f * ([threshold_s - T_air^f]_+ + overshoot_weight * [T_air^f - max_air_time_s]_+)``
+  so steps shorter than ``threshold_s`` (shuffling) and prolonged one-leg hesitation
+  past ``max_air_time_s`` are both penalized, with zero bonus for stalling on one leg.
+  Applies a 2-step OR contact filter (``contact | prev_contact`` on ``|F_z| > force_threshold``)
+  and gates touchdown evaluation to moving commands (``||u_cmd|| >= u_s``).
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
@@ -362,6 +379,8 @@ class FeetAirTimeReward(ManagerTermBase):
     self.command_name: str | None = params.get("command_name", "twist")
     self.u_s: float = float(params.get("u_s", 0.1))
     self.threshold_s: float = float(params.get("threshold_s", 0.5))
+    self.max_air_time_s: float = float(params.get("max_air_time_s", 0.6))
+    self.overshoot_weight: float = float(params.get("overshoot_weight", 0.5))
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
     self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
@@ -386,7 +405,10 @@ class FeetAirTimeReward(ManagerTermBase):
     first_contact = (self._air_time > 0.0) & contact_filt & self._has_prev.unsqueeze(-1)
     # Increment air time before touchdown scoring so the 1-step contact_filt delay is compensated.
     self._air_time = self._air_time + env.step_dt
-    val = torch.sum((self.threshold_s - self._air_time) * first_contact.float(), dim=-1)
+    shortfall = torch.clamp(self.threshold_s - self._air_time, min=0.0)
+    overshoot = torch.clamp(self._air_time - self.max_air_time_s, min=0.0)
+    penalty = shortfall + self.overshoot_weight * overshoot
+    val = torch.sum(penalty * first_contact.float(), dim=-1)
     if self.command_name is not None:
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None

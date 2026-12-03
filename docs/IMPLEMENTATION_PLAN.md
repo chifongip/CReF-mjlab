@@ -57,7 +57,7 @@ Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoi
    - **Recurrent Fusion**: 1-layer `GRU(128, 256)` $\to W_h \in \mathbb{R}^{128 \times 256} \to z_t^{\text{rec}} \in \mathbb{R}^{128}$; Highway Gate `Linear(256, 128) + Sigmoid` $\to \beta_t \in (0, 1)^{128}$.
    - **Policy Head**: MLP `128 → 256 → 128 → 15` (ELU) + learnable diagonal `GaussianDistribution(init_std=1.0)`.
    - **Asymmetric Critic**: MLP `[512, 256, 128] → 1` (ELU) taking $s_t = [o_t^p, v_t, m_t]$ (`54 + 3 + 187 = 244`), where $m_t$ is a yaw-aligned `1.6 m × 1.0 m` (`0.1 m` spacing = `187` points) elevation grid via `RayCastSensor`.
-   - **PPO Hyperparameters** (standard RSL-RL): `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `learning_rate = 1e-3` (adaptive, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.005`, `value_loss_coef = 1.0`, `max_grad_norm = 1.0`.
+   - **PPO Hyperparameters** (standard RSL-RL): `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `learning_rate = 1e-3` (adaptive, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.002`, `value_loss_coef = 1.0`, `max_grad_norm = 1.0`.
 3. **Reward, Foothold & Depth Scalar Thresholds** (baseline defaults):
    - Depth sensor: `d_max = 3.0 m`, `near_clip = 0.1 m` (with `mujoco_warp` miss `0.0` remapped to `d_max`).
    - Velocity tracking & standing: $\sigma_v = 0.25$, $\sigma_\omega = 0.25$, $v_s = 0.2\text{ m/s}$, $u_s = 0.1\text{ m/s}$.

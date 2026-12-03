@@ -47,7 +47,7 @@ class CReFPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   schedule: Literal["adaptive", "fixed"] = "adaptive"
   gamma: float = 0.99
   lam: float = 0.95
-  entropy_coef: float = 0.005
+  entropy_coef: float = 0.002
   desired_kl: float = 0.02
   min_learning_rate: float = 5e-5
   max_grad_norm: float = 1.0

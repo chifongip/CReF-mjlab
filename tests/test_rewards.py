@@ -176,6 +176,18 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   # Touchdown: env 0 (moving, vx=0.5) gets (0.5 - 0.10) = 0.40; env 1 (standing) gated to 0.0.
   mock_env.scene["feet_ground_contact"].data.force = planted
   assert torch.allclose(at_term(mock_env), torch.tensor([0.40, 0.0]), atol=1e-6)
+  # Healthy 0.54 s swing (27 steps in air) lies inside [0.5, 0.6] deadband -> 0.0 (no bonus).
+  mock_env.scene["feet_ground_contact"].data.force = foot0_air
+  for _ in range(27):
+    assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  assert torch.allclose(at_term(mock_env), torch.zeros(2), atol=1e-6)
+  # Prolonged 1.0 s flamingo hesitation (50 steps in air) -> overshoot 0.5 * (1.0 - 0.6) = 0.20.
+  mock_env.scene["feet_ground_contact"].data.force = foot0_air
+  for _ in range(50):
+    assert torch.allclose(at_term(mock_env), torch.zeros(2))
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  assert torch.allclose(at_term(mock_env), torch.tensor([0.20, 0.0]), atol=1e-5)
 
   # FeetContactReward uses matching 2-step OR contact_filt so 1-step unloads cannot farm reward.
   fc_cfg = SimpleNamespace(
@@ -201,13 +213,15 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
   assert torch.allclose(fc_term(mock_env), torch.tensor([1.0, 1.0]))
 
-  # FeetSwingClearanceReward: single-support dense clearance gated to moving cmds & 2-step filter.
+  # FeetSwingClearanceReward: single-support dense clearance gated to moving cmds, 2-step filter,
+  # and max_air_time_s cap to prevent flamingo hovering.
   sc_cfg = SimpleNamespace(
     params={
       "sensor_name": "feet_ground_contact",
       "command_name": "twist",
       "u_s": 0.1,
       "target_height_m": 0.10,
+      "max_air_time_s": 0.5,
       "force_threshold": 1.0,
     }
   )
@@ -223,6 +237,15 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   # Clamping at target_height_m=0.10 when env 1 moves too (dz=0.17 -> 1.0).
   cmd_buf[1, 2] = 0.5  # turning in place counts as moving
   assert torch.allclose(sc_term(mock_env), torch.tensor([0.5, 1.0]), atol=1e-6)
+  # Holding foot in air past max_air_time_s=0.50 s (25 filtered steps total -> 26th step = 0.52 s) drops to 0.0.
+  for _ in range(23):
+    assert torch.allclose(sc_term(mock_env), torch.tensor([0.5, 1.0]), atol=1e-6)
+  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
+  # Reset contact restores clearance on the next valid swing.
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
+  mock_env.scene["feet_ground_contact"].data.force = foot0_air
+  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
   # Descending swing (z_swing < z_stance) clamps cleanly at 0.0 (no negative penalty).
   mock_env.scene["robot"].data.body_link_pos_w = torch.tensor(
     [
@@ -286,13 +309,21 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "stumble",
   }
   assert set(cfg.rewards.keys()) == expected_terms
+  assert cfg.rewards["ang_vel_tracking"].weight == pytest.approx(2.5)
   assert cfg.rewards["feet_air_time"].weight == pytest.approx(-8.0)
+  assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.6)
+  assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(3.0)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.05)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
+  assert cfg.rewards["feet_swing_clearance"].params["max_air_time_s"] == pytest.approx(0.5)
   assert cfg.rewards["hip_pos"].weight == pytest.approx(-1.5)
   assert cfg.rewards["ankle_pos"].weight == pytest.approx(-2.0)
   assert cfg.rewards["joint_vel"].weight == pytest.approx(-3e-4)
+
+  from cref_mjlab.rl.config import make_cref_rl_cfg
+
+  assert make_cref_rl_cfg().algorithm.entropy_coef == pytest.approx(0.002)
 
   env = ManagerBasedRlEnv(cfg=cfg, device="cuda:0")
   env.reset()
