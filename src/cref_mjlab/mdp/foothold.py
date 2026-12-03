@@ -41,7 +41,7 @@ def extract_foothold_candidates(
   r_th: float = 0.015,
   eta_th: float = 0.95,
   h_min: torch.Tensor | float = -0.45,
-  min_points_per_window: int = 4,
+  min_points_per_window: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Extract supportable foothold candidate means from foot point-cloud grids.
 
@@ -61,7 +61,9 @@ def extract_foothold_candidates(
     r_th: Roughness threshold sqrt(max(lambda_1, 0)) < r_th.
     eta_th: Normal vertical alignment threshold |v_{1,z}| > eta_th.
     h_min: [M] or scalar minimum acceptable world z mean (reject recessed floors).
-    min_points_per_window: Minimum valid points required to form a window covariance.
+    min_points_per_window: Minimum valid points required to form a window covariance
+      (defaults to ``window_x_steps * window_y_steps`` so partial windows straddling
+      ``forward_min_x`` or missing-ray boundaries are rejected).
 
   Returns:
     cand_pos_w: [M, K, 3] candidate world means (zeroed where invalid).
@@ -103,7 +105,12 @@ def extract_foothold_candidates(
   num_win = sums.shape[1]
 
   counts = sums[..., 0]  # [M, K]
-  has_enough = counts >= (min_points_per_window - 0.5)
+  min_pts = (
+    window_x_steps * window_y_steps
+    if min_points_per_window is None
+    else min_points_per_window
+  )
+  has_enough = counts >= (min_pts - 0.5)
   denom_mean = counts.clamp(min=1.0).unsqueeze(-1)
   mu_rel = sums[..., 1:4] / denom_mean  # [M, K, 3]
   mu = mu_rel + origin.squeeze(1)  # [M, K, 3]
@@ -207,7 +214,7 @@ class FootholdPlacementReward(ManagerTermBase):
     self.r_th: float = float(params.get("r_th", 0.015))
     self.eta_th: float = float(params.get("eta_th", 0.95))
     self.recess_margin: float = float(params.get("recess_margin", 0.45))
-    self.s_xz: float = float(params.get("s_xz", 0.12))
+    self.s_xz: float = float(params.get("s_xz", 0.05))
     self.min_cmd_speed: float = float(params.get("min_cmd_speed", 0.1))
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))
     self.contact_force_threshold: float = float(
@@ -215,7 +222,9 @@ class FootholdPlacementReward(ManagerTermBase):
     )
     self.window_x_steps: int = int(params.get("window_x_steps", 7))
     self.window_y_steps: int = int(params.get("window_y_steps", 3))
-    self.min_points_per_window: int = int(params.get("min_points_per_window", 4))
+    self.min_points_per_window: int = int(
+      params.get("min_points_per_window", self.window_x_steps * self.window_y_steps)
+    )
     self._debug_vis_enabled: bool = bool(params.get("debug_vis", False))
 
     self.robot: Entity = env.scene["robot"]
@@ -474,9 +483,9 @@ class FootholdPlacementReward(ManagerTermBase):
       has_cand = valid.any(dim=-1)
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None
-      is_moving = torch.norm(cmd[td_env], dim=-1) >= self.min_cmd_speed
+      is_forward = cmd[td_env, 0] >= self.min_cmd_speed
       td_rew = torch.where(
-        has_cand & is_moving,
+        has_cand & is_forward,
         torch.exp(-min_dist / self.s_xz),
         torch.zeros_like(min_dist),
       )

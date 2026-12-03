@@ -104,7 +104,7 @@ def test_platform_terrain_height(level: str, expected_height: float) -> None:
 def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
   cfg = make_cref_train_terrain_cfg()
   assert cfg.terrain_generator is not None
-  assert cfg.max_init_terrain_level == 2
+  assert cfg.max_init_terrain_level == 0
   assert "flat" not in cfg.terrain_generator.sub_terrains
   gen = TerrainGenerator(cfg.terrain_generator, device="cpu")
   spec = mujoco.MjSpec()
@@ -115,10 +115,29 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
   data = mujoco.MjData(model)
   mujoco.mj_forward(model, data)
 
+  # Inspect lowest difficulty row (row 0 -> difficulty=0.0) across all 4 obstacle columns:
+  # col 0: stairs_up (0.02m), col 1: stairs_down (0.02m),
+  # col 2: gap (0.10m), col 3: platform (0.02m).
+  cardinals = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))
+
+  o_up0 = gen.terrain_origins[0, 0]
+  assert o_up0[2] == pytest.approx(-0.20, abs=1e-4)
+  assert _raycast_z(model, data, o_up0[0] + 1.15, o_up0[1]) == pytest.approx(-0.18, abs=1e-4)
+
+  o_down0 = gen.terrain_origins[0, 1]
+  assert o_down0[2] == pytest.approx(0.20, abs=1e-4)
+  assert _raycast_z(model, data, o_down0[0] + 1.15, o_down0[1]) == pytest.approx(0.18, abs=1e-4)
+
+  o_gap0 = gen.terrain_origins[0, 2]
+  assert _raycast_z(model, data, o_gap0[0] + 1.05, o_gap0[1]) == pytest.approx(-1.5, abs=1e-4)
+  assert _raycast_z(model, data, o_gap0[0] + 1.20, o_gap0[1]) == pytest.approx(0.0, abs=1e-4)
+
+  o_plat0 = gen.terrain_origins[0, 3]
+  assert _raycast_z(model, data, o_plat0[0] + 1.75, o_plat0[1]) == pytest.approx(0.02, abs=1e-4)
+
   # Inspect highest difficulty row (row 9 -> difficulty=1.0) across all 4 obstacle columns:
   # col 0: stairs_up (0.20m), col 1: stairs_down (0.20m),
   # col 2: gap (0.75m), col 3: platform (0.40m).
-  cardinals = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))
 
   # col 0: recessed pyramid stairs ascending outward from center (z=-2.0m) in all 4 directions.
   o_up = gen.terrain_origins[9, 0]

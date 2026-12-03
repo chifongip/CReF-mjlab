@@ -60,13 +60,13 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
       "stairs_up": CReFPyramidStairsTerrainCfg(
         proportion=0.25,
         direction="up",
-        riser_height_range=(0.04, 0.20),
+        riser_height_range=(0.02, 0.20),
         tread_depth=0.30,
       ),
       "stairs_down": CReFPyramidStairsTerrainCfg(
         proportion=0.25,
         direction="down",
-        riser_height_range=(0.04, 0.20),
+        riser_height_range=(0.02, 0.20),
         tread_depth=0.30,
       ),
       "gap": CReFConcentricGapTerrainCfg(
@@ -77,7 +77,7 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
       ),
       "platform": CReFConcentricPlatformTerrainCfg(
         proportion=0.25,
-        platform_height_range=(0.05, 0.40),
+        platform_height_range=(0.02, 0.40),
         ring_width=1.5,
       ),
     },
@@ -85,7 +85,7 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
   return TerrainEntityCfg(
     terrain_type="generator",
     terrain_generator=generator_cfg,
-    max_init_terrain_level=2,
+    max_init_terrain_level=0,
   )
 
 

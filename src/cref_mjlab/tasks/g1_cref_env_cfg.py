@@ -317,8 +317,9 @@ def make_g1_cref_env_cfg(
         "ray_sensor_name": "foot_pointcloud",
         "contact_sensor_name": "feet_ground_contact",
         "command_name": "twist",
-        "s_xz": 0.12,
+        "s_xz": 0.05,
         "min_cmd_speed": 0.1,
+        "min_points_per_window": 21,
         "debug_vis": False,
       },
     )

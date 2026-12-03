@@ -142,9 +142,9 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 
 **Foothold Placement Parameters (`FootholdPlacementReward`)**:
 - Forward gating: `local_x >= 0.5 * max(v_x_cmd, 0)` (`forward_gate_time_s = 0.5 s`).
-- Candidate windows: `7 × 3` grid cells (`24 cm × 10 cm` span at `4 cm` stride), `min_points_per_window = 4`.
+- Candidate windows: `7 × 3` grid cells (`24 cm × 8 cm` center-to-center span at `4 cm` stride), `min_points_per_window = 21` (requires full valid `7 × 3` windows so partial boundary slivers straddling `forward_min_x` or missing rays are rejected).
 - Acceptance thresholds (Eq. 20): roughness `r_th = 0.015 m`, horizontality `eta_th = 0.95`, non-recessed `h_min = z_foot_liftoff - 0.45 m`.
-- Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** using 2-step OR `contact_filt` (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.12 m` and moving-command gate `min_cmd_speed = 0.1 m/s`.
+- Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** using 2-step OR `contact_filt` (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.05 m` and forward-command gate `v_x_cmd >= 0.1 m/s` (`min_cmd_speed = 0.1`, preventing standing, pure in-place turns, and lateral/backward commands from farming forward candidates at `forward_min_x = 0`).
 - Playback debug visualization (`debug_vis`): disabled during training (`False`), enabled in `play=True` (`True`, toggleable via Viser's `Debug Viz -> foothold_placement` checkbox); renders liftoff candidate centers (cyan/orange spheres for left/right foot, muted in stance) and highlights the swinging foot's nearest $x$-$z$ candidate with a green sphere, yaw-aligned support patch box, and foot-to-candidate arrow.
 
 ---
@@ -152,15 +152,15 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 ## 8. Terrains & Curriculums
 
 ### Training Terrain Grid (`make_cref_train_terrain_cfg`)
-- Omni-directional obstacle curriculum grid matching `RPL-mjlab` & CReF Fig. 3: **10 difficulty rows × 4 obstacle columns** (no dedicated flat column), `8.0 m × 8.0 m` active square tiles + `1.0 m` flat connectors (`9.0 m × 9.0 m` pitch), outer border `2.0 m`, `max_init_terrain_level = 2`.
+- Omni-directional obstacle curriculum grid matching `RPL-mjlab` & CReF Fig. 3: **10 difficulty rows × 4 obstacle columns** (no dedicated flat column), `8.0 m × 8.0 m` active square tiles + `1.0 m` flat connectors (`9.0 m × 9.0 m` pitch), outer border `2.0 m`, `max_init_terrain_level = 0`.
 - Robot spawns at the tile center `(4.0, 4.0, center_z)` on a `2.0 m × 2.0 m` central platform (`reset_base` uniform `x, y ∈ [-0.6, 0.6] m`, `yaw ∈ [-π, π]`) so turning in any direction requires traversing the terrain.
 
 | Terrain Type | Proportion | Parameter Range (Difficulty `0.0 -> 1.0`) | Geometry Details |
 | :--- | :---: | :--- | :--- |
-| `stairs_up` (`CReFPyramidStairsTerrainCfg`) | `0.25` | `riser ∈ [0.04, 0.20] m`, `tread = 0.30 m` | 4-sided recessed pyramid stairs ascending outward (10 steps) |
-| `stairs_down` (`CReFPyramidStairsTerrainCfg`) | `0.25` | `riser ∈ [0.04, 0.20] m`, `tread = 0.30 m` | 4-sided raised pyramid stairs descending outward (10 steps) |
+| `stairs_up` (`CReFPyramidStairsTerrainCfg`) | `0.25` | `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` | 4-sided recessed pyramid stairs ascending outward (10 steps) |
+| `stairs_down` (`CReFPyramidStairsTerrainCfg`) | `0.25` | `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` | 4-sided raised pyramid stairs descending outward (10 steps) |
 | `gap` (`CReFConcentricGapTerrainCfg`) | `0.25` | `width ∈ [0.10, 0.75] m` | 2 concentric square moat gaps (`1.2 m` landing ring, pit at `z = -1.5 m`) |
-| `platform` (`CReFConcentricPlatformTerrainCfg`) | `0.25` | `height ∈ [0.05, 0.40] m` | Concentric `1.5 m`-wide raised square ring (step-up + step-down in all directions) |
+| `platform` (`CReFConcentricPlatformTerrainCfg`) | `0.25` | `height ∈ [0.02, 0.40] m` | Concentric `1.5 m`-wide raised square ring (step-up + step-down in all directions) |
 
 ### Evaluation Terrain Suite (`make_cref_eval_terrain_cfg`, Table II)
 - Linear `14.0 m × 4.0 m` evaluation tracks (`CReFStairsTerrainCfg`, `CReFGapTerrainCfg`, `CReFPlatformTerrainCfg`):

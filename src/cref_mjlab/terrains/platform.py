@@ -48,7 +48,7 @@ class CReFFlatTerrainCfg(SubTerrainCfg):
 class CReFPlatformTerrainCfg(SubTerrainCfg):
   """Linear track along +X with raised platform(s) of configurable height."""
 
-  platform_height_range: tuple[float, float] = (0.05, 0.40)
+  platform_height_range: tuple[float, float] = (0.02, 0.40)
   """Min/max platform height (m), interpolated linearly by difficulty."""
   platform_length: float = 2.0
   """Length (m) of each raised platform along +X."""
@@ -132,7 +132,7 @@ class CReFConcentricPlatformTerrainCfg(SubTerrainCfg):
   direction.
   """
 
-  platform_height_range: tuple[float, float] = (0.05, 0.40)
+  platform_height_range: tuple[float, float] = (0.02, 0.40)
   """Min/max raised platform height (m), interpolated linearly by difficulty."""
   ring_width: float = 1.5
   """Radial width (m) of the concentric raised platform ring."""

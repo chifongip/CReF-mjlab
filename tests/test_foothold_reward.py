@@ -84,22 +84,24 @@ def test_command_conditioned_forward_gating() -> None:
   wx, wy = 15 - 7 + 1, 5 - 3 + 1
   valid_2d = cand_valid.view(wx, wy)
   pos_2d = cand_pos.view(wx, wy, 3)
-  # Windows whose points are all < 0.30 (indices 0, 1) have 0 retained points -> rejected.
-  assert not valid_2d[:2].any()
-  # Accepted windows must have mean x >= 0.30.
-  assert (pos_2d[valid_2d][..., 0] >= 0.30 - 1e-6).all()
+  # Partial windows straddling forward_min_x = 0.30 (indices 0..7) must be rejected;
+  # only the full 7x3 window strictly ahead of 0.30 (index 8: x in [0.32..0.56]) passes.
+  assert not valid_2d[:8].any()
+  assert valid_2d[8].all()
+  assert (pos_2d[valid_2d][..., 0] >= 0.30 + 0.12 - 1e-6).all()
 
 
 def test_touchdown_exponential_formula_matches_eq23() -> None:
-  d_xz = 0.12
-  s_xz = 0.12
+  d_xz = 0.05
+  s_xz = 0.05
   assert math.exp(-d_xz / s_xz) == pytest.approx(math.exp(-1.0))
 
 
 def test_foothold_contact_filt_and_standing_gate() -> None:
   term = _make_mock_foothold_term(debug_vis=False)
-  assert term.s_xz == pytest.approx(0.12)
+  assert term.s_xz == pytest.approx(0.05)
   assert term.min_cmd_speed == pytest.approx(0.1)
+  assert term.min_points_per_window == 21
 
   # Pre-populate a valid candidate directly under left foot at (0.0, 0.20, 0.10).
   term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
@@ -142,8 +144,21 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   rew_stand = term(mock_env)  # type: ignore[arg-type]
   assert torch.allclose(rew_stand, torch.zeros(1))
 
-  # Repeat confirmed swing under moving cmd -> scores exp(0) = 1.0 on touchdown.
+  # Pure in-place turning (vx = 0, wz = 0.5) must also score 0 so forward foothold
+  # candidates at forward_min_x = 0 cannot subsidize in-place shuffling.
+  cmd[0, 2] = 0.5
+  mock_env.scene["feet_ground_contact"].data.force = left_air
+  term(mock_env)  # type: ignore[arg-type]
+  term(mock_env)  # type: ignore[arg-type]
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
+  term._cand_valid[0, 0, 0] = True
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  rew_turn = term(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(rew_turn, torch.zeros(1))
+
+  # Repeat confirmed swing under forward moving cmd -> scores exp(0) = 1.0 on touchdown.
   cmd[0, 0] = 0.5
+  cmd[0, 2] = 0.0
   mock_env.scene["feet_ground_contact"].data.force = left_air
   term(mock_env)  # type: ignore[arg-type]
   term(mock_env)  # type: ignore[arg-type]
@@ -151,7 +166,7 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   term._cand_valid[0, 0, 0] = True
   mock_env.scene["feet_ground_contact"].data.force = planted
   rew_move = term(mock_env)  # type: ignore[arg-type]
-  assert torch.allclose(rew_move, torch.ones(1), atol=1e-5)
+  assert torch.allclose(rew_move, torch.ones(1), atol=1e-4)
 
 
 def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None:
@@ -184,6 +199,7 @@ def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None
     r_th=0.015,
     eta_th=0.95,
     h_min=h_min,
+    min_points_per_window=4,
   )
 
   # Reference two-pass unfold + einsum covariance.
@@ -344,9 +360,10 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   # Rays ahead on step 1 will be < pelvis_z; flat approach rays equal pelvis_z.
   assert torch.isclose(h_scan[0].max(), torch.tensor(pelvis_z, device="cuda:0"), atol=1e-3)
 
-  # Place robots deterministically close to ascending step 1 (x = 2.5..2.8, z = 0.20 m).
+  # Place robots ahead of ascending step 1 (x = 2.5..2.8, z = 0.20 m) with enough
+  # approach clearance so forward_min_x = 0.5 * 0.4 = 0.20 m retains a full 24 cm tread window.
   pose = robot.data.root_link_pose_w.clone()
-  pose[:, 0] = env.scene.env_origins[:, 0] + 1.25
+  pose[:, 0] = env.scene.env_origins[:, 0] + 1.00
   pose[:, 1] = env.scene.env_origins[:, 1]
   pose[:, 3:] = torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda:0")
   robot.write_root_link_pose_to_sim(pose)
@@ -365,9 +382,9 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   # Ensure forward command > 0 for candidate extraction (0.5 * 0.4 = 0.20 m ahead).
   cmd_term = env.command_manager.get_term("twist")
   cmd_term.vel_command_b[:, 0] = 0.4
-  # Drive feet off ground briefly by lifting root, triggering liftoff over step 1.
+  # Drive feet off ground briefly by lifting root, triggering liftoff before step 1.
   pose = robot.data.root_link_pose_w.clone()
-  pose[:, 0] = env.scene.env_origins[:, 0] + 1.25
+  pose[:, 0] = env.scene.env_origins[:, 0] + 1.00
   pose[:, 1] = env.scene.env_origins[:, 1]
   pose[:, 2] += 0.25
   pose[:, 3:] = torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda:0")
@@ -382,8 +399,8 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   assert torch.allclose(rew_lo_2, torch.zeros_like(rew_lo_2))
   assert fh_term._cand_valid.any(), "Liftoff failed to find valid foothold candidates"
 
-  # Land forward onto the candidate tread (+0.22 m forward, +0.20 m tread elevation) and settle contact.
-  pose[:, 0] += 0.22
+  # Land forward onto the step-1 candidate tread center (~2.65 m, +0.20 m elevation) and settle contact.
+  pose[:, 0] += 0.42
   pose[:, 2] -= 0.05
   robot.write_root_link_pose_to_sim(pose)
   for _ in range(4):

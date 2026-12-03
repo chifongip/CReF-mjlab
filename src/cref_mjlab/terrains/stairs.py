@@ -96,7 +96,7 @@ class StairStepMetadata:
 class CReFStairsTerrainCfg(SubTerrainCfg):
   """Linear ascending-then-descending stair track along +X."""
 
-  riser_height_range: tuple[float, float] = (0.04, 0.20)
+  riser_height_range: tuple[float, float] = (0.02, 0.20)
   """Min/max riser height (m), interpolated linearly by difficulty."""
   tread_depth: float = 0.30
   """Tread depth (m) per step (30 cm in Table II)."""
@@ -209,7 +209,7 @@ class CReFPyramidStairsTerrainCfg(SubTerrainCfg):
 
   direction: Literal["up", "down"] = "up"
   """Outward travel direction from the central spawn platform."""
-  riser_height_range: tuple[float, float] = (0.04, 0.20)
+  riser_height_range: tuple[float, float] = (0.02, 0.20)
   """Min/max riser height (m), interpolated linearly by difficulty."""
   tread_depth: float = 0.30
   """Tread depth (m) per step (30 cm in Table II)."""
