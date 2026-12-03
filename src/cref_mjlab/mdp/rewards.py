@@ -209,6 +209,67 @@ class FeetContactReward(ManagerTermBase):
     return i_stand + (1.0 - i_stand) * i_single_window
 
 
+class FeetSwingClearanceReward(ManagerTermBase):
+  """Dense single-support swing foot clearance reward relative to the stance foot.
+
+  Rewards lifting the swinging foot toward ``target_height_m`` above the grounded
+  stance foot during single-foot support on moving commands (``||u_cmd|| >= u_s``):
+
+      I_moving * I_single * clamp(z_swing - z_stance, 0, h_target) / h_target
+
+  Applies the same 2-step OR ``contact_filt`` as ``FeetContactReward`` and
+  ``FeetAirTimeReward`` so 1-step contact chatter cannot farm clearance reward,
+  and returns 0 during standing, double-support, or two-foot flight.
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.command_name: str = str(params.get("command_name", "twist"))
+    self.u_s: float = float(params.get("u_s", 0.1))
+    self.target_height_m: float = float(params.get("target_height_m", 0.10))
+    self.force_threshold: float = float(params.get("force_threshold", 1.0))
+    if self.target_height_m <= 0.0:
+      raise ValueError("target_height_m must be strictly positive.")
+    self.robot: Entity = env.scene["robot"]
+    ids, _ = self.robot.find_bodies(
+      ("left_ankle_roll_link", "right_ankle_roll_link"), preserve_order=True
+    )
+    self.body_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
+    self._prev_raw_contact = torch.zeros(
+      self.num_envs, 2, dtype=torch.bool, device=self.device
+    )
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
+    self._prev_raw_contact[env_ids] = False
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    sensor: ContactSensor = env.scene[self.sensor_name]
+    force = sensor.data.force
+    assert force is not None
+    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    in_contact = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
+
+    single_contact = in_contact.sum(dim=-1) == 1
+    feet_z = self.robot.data.body_link_pos_w[:, self.body_ids, 2]  # [B, 2]
+    z_stance = (feet_z * in_contact.float()).sum(dim=-1)
+    z_swing = (feet_z * (~in_contact).float()).sum(dim=-1)
+    clearance = (
+      torch.clamp(z_swing - z_stance, min=0.0, max=self.target_height_m)
+      / self.target_height_m
+    )
+
+    cmd = env.command_manager.get_command(self.command_name)
+    assert cmd is not None
+    is_moving = (torch.norm(cmd, dim=-1) >= self.u_s).float()
+    return is_moving * single_contact.float() * clearance
+
+
 def feet_y_distance_exp(
   env: ManagerBasedRlEnv,
   target_y: float = TARGET_FEET_Y_DISTANCE,

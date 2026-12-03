@@ -6,6 +6,7 @@ from cref_mjlab.mdp.observations import lower_body_joint_pos_rel, lower_body_joi
 from cref_mjlab.mdp.rewards import (
   FeetAirTimeReward,
   FeetContactReward,
+  FeetSwingClearanceReward,
   FootImpactAccReward,
   FootImpactVelReward,
   action_smoothness_l2,
@@ -31,6 +32,7 @@ from cref_mjlab.mdp.rewards import (
 __all__ = [
   "FeetAirTimeReward",
   "FeetContactReward",
+  "FeetSwingClearanceReward",
   "FootImpactAccReward",
   "FootImpactVelReward",
   "FootholdPlacementReward",

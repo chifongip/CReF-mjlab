@@ -112,7 +112,7 @@ Configured via `UniformVelocityCommandCfg` (`src/cref_mjlab/mdp/commands.py`):
 
 ## 7. Reward Functions (Table I + Foothold Placement + G1 Torso Stability)
 
-All **21 terms** from Table I of the paper (with G1-native geometry targets `TARGET_BASE_HEIGHT = 0.75 m`, `TARGET_FEET_Y_DISTANCE = 0.24 m`), plus **2 G1 torso stability terms** adapted from `RPL-mjlab` to stabilize the 3-DoF waist and torso-mounted depth camera without locking `waist_roll`/`waist_pitch` balance assistance:
+All **21 terms** from Table I of the paper (with G1-native geometry targets `TARGET_BASE_HEIGHT = 0.75 m`, `TARGET_FEET_Y_DISTANCE = 0.24 m` and empirically calibrated G1 gait weights documented in [G1_GAIT_HYPERPARAMETERS.md](G1_GAIT_HYPERPARAMETERS.md)), plus **2 G1 torso stability terms** (adapted from `RPL-mjlab`) and **1 G1 dense single-support swing clearance term** (`feet_swing_clearance`):
 
 | Term Name | Expression / Implementation | Weight | Key Constants / Notes |
 | :--- | :--- | :---: | :--- |
@@ -121,23 +121,24 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | `orientation` | $\exp(-10 \|r_{xy}^{\text{grav}}\|_2)$ | `1.0` | Pelvis projected gravity XY norm |
 | `torso_orientation` | $\exp(-(\|r_{xy}^{\text{grav, torso}}\|_2^2 + q_{\text{waist\_yaw}}^2)/0.05)$ | `1.0` | G1 `torso_link` uprightness + `waist_yaw_joint` alignment (from `RPL-mjlab`) |
 | `feet_contact` | $\mathbb{I}_{\text{stand}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | $u_s = 0.1\text{ m/s}$, 10-step (`0.2 s`) single-foot history with 2-step OR `contact_filt` on `|F_z| > 1 N` |
+| `feet_swing_clearance` | $\mathbb{I}_{\text{moving}}\mathbb{I}_{\text{single}}\operatorname{clamp}(z^{\text{swing}} - z^{\text{stance}}, 0, h)/h$ | `0.5` | G1 dense single-support clearance (`FeetSwingClearanceReward`), `h = 0.10 m`, 2-step OR `contact_filt` on `|F_z| > 1 N` |
 | `feet_y_distance` | $\exp(-10 \|d_y^{\text{feet}} - 0.24\|)$ | `0.1` | Yaw-invariant lateral ankle separation |
-| `foothold_placement` | $\sum_f I_{\text{td}}^f \exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | Replaced by `foothold_fcqr` (`-2.0`, `foot_radius = 0.12 m`) in `CReF-G1-FCQR` |
+| `foothold_placement` | $\sum_f I_{\text{td}}^f \exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `3.0` | G1-calibrated weight (`s_xz = 0.05 m` kept); replaced by `foothold_fcqr` (`-2.0`, `foot_radius = 0.12 m`) in `CReF-G1-FCQR` |
 | `base_height` | $\exp(-10 \|(z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.75\|)$ (Eq. 5) | `0.8` | Support threshold $|F_z^f| > 1\text{ N}$; zero-contact fallback $\min(z^f)$ |
 | `lin_vel_z` | $v_z^2$ | `-1.0` | Base vertical velocity |
 | `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | Pelvis roll/pitch angular velocity |
 | `torso_ang_vel_xy` | $\|\omega_{xy}^{\text{torso, body}}\|^2$ | `-0.2` | G1 `torso_link` roll/pitch angular velocity damping (from `RPL-mjlab`) |
-| `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | 15 controlled lower-body joints |
+| `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-3e-4` | 15 controlled lower-body joints (G1-calibrated from `-1e-3`) |
 | `action_rate` | $\|a_t - a_{t-1}\|^2$ | `-0.01` | First-order action difference |
 | `action_smoothness` | $\|a_t - 2a_{t-1} + a_{t-2}\|^2$ | `-0.01` | Second-order action difference |
-| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f (0.5 - T_{\text{air}}^f)$ | `-2.5` | `FeetAirTimeReward`: target air time `0.5 s`, 2-step OR `contact_filt` on `|F_z| > 1 N`, moving-command gate `||u_cmd|| >= 0.1` |
+| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f (0.5 - T_{\text{air}}^f)$ | `-8.0` | `FeetAirTimeReward`: target air time `0.5 s`, 2-step OR `contact_filt` on `|F_z| > 1 N`, moving-command gate `||u_cmd|| >= 0.1` (G1-calibrated from `-2.5`) |
 | `foot_slip` | $\sum_f \mathbb{I}(\|F^f\| > 5) \|v_{xyz}^f\|$ | `-0.2` | 3D foot slip speed during `> 5 N` contact (Table I) |
 | `foot_impact_acc` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|\dot{v}_z^f\| - a_0]_+$ | `-0.5` | $a_0 = 25.0\text{ m/s}^2$ |
 | `foot_impact_vel` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [v_{\text{imp},z}^f - v_0]_+$ | `-1.5` | `FootImpactVelReward`: $v_0 = 0.5\text{ m/s}$, pre-impact $\max(|v_{z,t-1}^f|, |v_{z,t}^f|)$ at touchdown |
 | `dof_pos_limits` | $\sum_j ([q_j^{\min} - q_j]_+ + [q_j - q_j^{\max}]_+)$ | `-10.0` | Soft limits (`0.95` factor) on 15 lower-body DoFs |
 | `dof_vel_limits` | $\sum_j [\|\dot{q}_j\| - \dot{q}_j^{\max}]_+$ | `-0.6` | Velocity limits from `g1_model.json` on 15 DoFs |
-| `hip_pos` | $\sum_{j \in \mathcal{J}_{\text{hip } x/z}} (q_j - q_j^0)^2$ | `-7.0` | Left/right hip roll & yaw joints |
-| `ankle_pos` | $\sum_{j \in \mathcal{J}_{\text{ank } x}} (q_j - q_j^0)^2$ | `-10.0` | Left/right ankle roll joints |
+| `hip_pos` | $\sum_{j \in \mathcal{J}_{\text{hip } x/z}} (q_j - q_j^0)^2$ | `-1.5` | Left/right hip roll & yaw joints (G1-calibrated from `-7.0`) |
+| `ankle_pos` | $\sum_{j \in \mathcal{J}_{\text{ank } x}} (q_j - q_j^0)^2$ | `-2.0` | Left/right ankle roll joints (G1-calibrated from `-10.0`) |
 | `stumble` | $\mathbb{I}(\exists f : \|F_{xy}^f\| > 5 \|F_z^f\| \land \|F_{xy}^f\| > 1)$ | `-10.0` | Horizontal impact vs. normal force |
 
 **Foothold Placement Parameters (`FootholdPlacementReward`)**:
@@ -206,7 +207,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 - `scene.num_envs = 1` (overridable via `uv run play ... --num-envs N`), `episode_length_s = 1e9`, `observations["proprio"].enable_corruption = False`, and `rewards["foothold_placement"].params["debug_vis"] = True` (when `foothold_placement` is active).
 - Removes `push_robot` event, `out_of_terrain_bounds` termination, and `curriculum`; prepends `randomize_terrain` (`mode="reset"`) ahead of `reset_base` for interactive playback on generated terrains (omitted on `CReF-G1-Flat` plane terrain, and popped automatically by `cref_mjlab.rl.eval_utils.make_eval_env_and_actor` for deterministic benchmark runs).
 - Sets `terrain_generator.curriculum = False`, `num_rows = 4`, `num_cols = 4` (when `terrain_generator` is present).
-- **Viewer (`ViewerConfig`)**: Tracks `robot/torso_link` (`origin_type = ASSET_BODY`, `entity_name = "robot"`, `body_name = "torso_link"`, `distance = 3.0`, `elevation = -5.0`, `azimuth = 90.0`) with `reward_bar_max_terms = 25` so all 23 reward terms display in Viser.
+- **Viewer (`ViewerConfig`)**: Tracks `robot/torso_link` (`origin_type = ASSET_BODY`, `entity_name = "robot"`, `body_name = "torso_link"`, `distance = 3.0`, `elevation = -5.0`, `azimuth = 90.0`) with `reward_bar_max_terms = 25` so all 24 reward terms display in Viser.
 - **Checkpoints & Playback (`CReFOnPolicyRunner`, `CReFRunnerCfg`)**:
   - All six tasks write under `experiment_name = "cref_g1"` with variant-scoped `load_run = ".*_{run_name}$"` so `--checkpoint-file latest` and `--agent.resume True` stay isolated per task variant.
   - `CReFOnPolicyRunner.load()` supports both full training checkpoints and lightweight actor-only playback checkpoints (also exportable via `save_playback_checkpoint()`), preserves `common_step_counter` during actor-only playback (`load_cfg={"actor": True}`), and resets recurrent hidden states + depth rollout caches on weight load/hot-swap.

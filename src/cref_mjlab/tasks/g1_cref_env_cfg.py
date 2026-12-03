@@ -28,6 +28,7 @@ from mjlab.viewer import ViewerConfig
 from cref_mjlab.mdp import (
   FeetAirTimeReward,
   FeetContactReward,
+  FeetSwingClearanceReward,
   FootholdPlacementReward,
   FootImpactAccReward,
   FootImpactVelReward,
@@ -214,7 +215,7 @@ def make_g1_cref_env_cfg(
     ),
   }
 
-  # All 21 Table I reward terms plus 2 G1 torso stability terms (adapted from RPL-mjlab).
+  # All 21 Table I reward terms plus G1 torso stability and swing clearance adaptations.
   rewards: dict[str, RewardTermCfg] = {
     "lin_vel_tracking": RewardTermCfg(
       func=lin_vel_tracking_exp,
@@ -242,6 +243,17 @@ def make_g1_cref_env_cfg(
         "window_s": 0.2,
       },
     ),
+    "feet_swing_clearance": RewardTermCfg(
+      func=FeetSwingClearanceReward,
+      weight=0.5,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+        "u_s": 0.1,
+        "target_height_m": 0.10,
+        "force_threshold": 1.0,
+      },
+    ),
     "feet_y_distance": RewardTermCfg(func=feet_y_distance_exp, weight=0.1),
     "base_height": RewardTermCfg(
       func=base_height_exp,
@@ -253,7 +265,7 @@ def make_g1_cref_env_cfg(
     "torso_ang_vel_xy": RewardTermCfg(func=torso_ang_vel_xy_l2, weight=-0.2),
     "joint_vel": RewardTermCfg(
       func=envs_mdp.joint_vel_l2,
-      weight=-1e-3,
+      weight=-3e-4,
       params={
         "asset_cfg": SceneEntityCfg("robot", joint_names=tuple(G1_MODEL["lower_body_joint_names"]))
       },
@@ -262,7 +274,7 @@ def make_g1_cref_env_cfg(
     "action_smoothness": RewardTermCfg(func=action_smoothness_l2, weight=-0.01),
     "feet_air_time": RewardTermCfg(
       func=FeetAirTimeReward,
-      weight=-2.5,
+      weight=-8.0,
       params={
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
@@ -292,8 +304,8 @@ def make_g1_cref_env_cfg(
     ),
     "dof_pos_limits": RewardTermCfg(func=dof_pos_limits, weight=-10.0),
     "dof_vel_limits": RewardTermCfg(func=dof_vel_limits, weight=-0.6),
-    "hip_pos": RewardTermCfg(func=hip_pos_l2, weight=-7.0),
-    "ankle_pos": RewardTermCfg(func=ankle_pos_l2, weight=-10.0),
+    "hip_pos": RewardTermCfg(func=hip_pos_l2, weight=-1.5),
+    "ankle_pos": RewardTermCfg(func=ankle_pos_l2, weight=-2.0),
     "stumble": RewardTermCfg(
       func=stumble_penalty,
       weight=-10.0,
@@ -312,7 +324,7 @@ def make_g1_cref_env_cfg(
   else:
     rewards["foothold_placement"] = RewardTermCfg(
       func=FootholdPlacementReward,
-      weight=2.0,
+      weight=3.0,
       params={
         "ray_sensor_name": "foot_pointcloud",
         "contact_sensor_name": "feet_ground_contact",
