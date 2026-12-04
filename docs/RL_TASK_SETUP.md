@@ -97,12 +97,12 @@ Four observation groups are output as a `TensorDict`:
 
 ## 6. Commands (`twist`)
 
-Configured via `UniformVelocityCommandCfg` (`src/cref_mjlab/mdp/commands.py`):
+Configured via `CReFVelocityCommandCfg` (`UniformVelocityCommandCfg` subclass in `src/cref_mjlab/mdp/commands.py`):
 
 | Field | Value | Notes |
 | :--- | :--- | :--- |
-| `lin_vel_x` range | `(-0.2, 1.0) m/s` | Asymmetric range favoring forward traversal |
-| `lin_vel_y` range | `(-0.2, 0.2) m/s` | Lateral velocity |
+| `lin_vel_x` range | `(0.0, 1.0) m/s` | Forward-only traversal (`v_x >= 0`, matching front-facing depth FOV) |
+| `lin_vel_y` range | `(0.0, 0.0) m/s` | Disabled lateral command (`v_y = 0`, locked inert in Viser GUI; lateral drift still penalized by `lin_vel_tracking`) |
 | `ang_vel_z` range | `(-0.5, 0.5) rad/s` | Yaw rate clamp for heading control |
 | `heading` range | `(-pi, pi) rad` | Omni-directional target heading |
 | `resampling_time_range` | `(4.0, 8.0) s` | Resampled within episodes |

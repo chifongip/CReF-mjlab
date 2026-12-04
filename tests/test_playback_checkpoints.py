@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -54,6 +56,83 @@ def test_play_env_and_viewer_cfg_defaults() -> None:
     else:
       assert "randomize_terrain" in event_keys
       assert event_keys.index("randomize_terrain") < event_keys.index("reset_base")
+
+    cmd_cfg = train_cfg.commands["twist"]
+    assert cmd_cfg.ranges.lin_vel_x == (0.0, 1.0)
+    assert cmd_cfg.ranges.lin_vel_y == (0.0, 0.0)
+
+
+def test_cref_velocity_command_forward_only_and_viser_gui_safe() -> None:
+  from cref_mjlab.mdp.commands import CReFVelocityCommand, make_cref_command_cfg
+
+  cfg = make_cref_command_cfg()
+  mock_env = SimpleNamespace(
+    num_envs=64,
+    device="cpu",
+    step_dt=0.02,
+    scene={"robot": SimpleNamespace(data=SimpleNamespace(heading_w=torch.zeros(64)))},
+  )
+  term = cfg.build(mock_env)  # type: ignore[arg-type]
+  assert isinstance(term, CReFVelocityCommand)
+
+  term._resample_command(torch.arange(64))
+  term._resolve_command(torch.zeros(64))
+  assert torch.all(term.command[:, 0] >= 0.0)
+  assert torch.all(term.command[:, 0] <= 1.0)
+  assert torch.all(term.command[:, 1] == 0.0)
+
+  # Mirror viser.GuiApi.add_slider's exact bounds checks so zero-width lin_vel_y cannot crash play.
+  class _StubSlider:
+    def __init__(self, label, *, min, max, step, initial_value, disabled=False):
+      if max < min:
+        raise ValueError(f"max ({max}) < min ({min})")
+      if step <= 0:
+        raise ValueError(f"step ({step}) <= 0")
+      if not (max >= initial_value >= min):
+        raise ValueError(f"initial_value ({initial_value}) outside [{min}, {max}]")
+      self.label = label
+      self.min = min
+      self.max = max
+      self.step = step
+      self.value = initial_value
+      self.disabled = disabled
+
+    def on_update(self, fn):
+      return fn
+
+  class _StubControl:
+    def __init__(self, initial_value=False):
+      self.value = initial_value
+
+    def on_click(self, fn):
+      return fn
+
+  sliders: list[_StubSlider] = []
+
+  class _StubGui:
+    def add_folder(self, _name):
+      return nullcontext()
+
+    def add_checkbox(self, _label, initial_value=False):
+      return _StubControl(initial_value)
+
+    def add_slider(self, label, *, min, max, step, initial_value, disabled=False):
+      s = _StubSlider(
+        label, min=min, max=max, step=step, initial_value=initial_value, disabled=disabled
+      )
+      sliders.append(s)
+      return s
+
+    def add_button(self, _label, icon=None):
+      del icon
+      return _StubControl()
+
+  term.create_gui("twist", SimpleNamespace(gui=_StubGui()), lambda: 0)  # type: ignore[arg-type]
+  assert len(term._joystick_sliders) == 3
+  sx, sy, sz = term._joystick_sliders
+  assert sx.min == 0.0 and sx.max == 1.0 and not sx.disabled
+  assert sy.min == 0.0 and sy.max == 0.0 and sy.value == 0.0 and sy.disabled
+  assert sz.min == -0.5 and sz.max == 0.5 and not sz.disabled
 
 
 def test_latest_checkpoint_isolated_per_task_variant(tmp_path: Path) -> None:
