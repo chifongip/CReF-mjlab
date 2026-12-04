@@ -37,6 +37,7 @@ Primary configuration sources:
 | Default `num_envs` | `4096` | Training default (overridable via `--env.scene.num-envs`) |
 | `env_spacing` | `2.5 m` | Used for plane terrains; generator uses grid origins |
 | `nconmax` | `96` | MuJoCo-Warp max contacts per world (33-primitive capsule collision model including 7 capsules/foot) |
+| `njmax` | `512` | MuJoCo-Warp max constraint rows (`nefc`) per world (prevents `128`-row default overflow under pyramidal foot contacts + joint limits on obstacles) |
 | `nccdmax` | `4` | MuJoCo-Warp max convex collision contacts per world |
 | `contact_sensor_maxmatch` | `64` | MuJoCo-Warp contact match buffer |
 | `ccd_iterations` | `50` | MuJoCo convex collision iterations |

@@ -446,6 +446,7 @@ def make_g1_cref_env_cfg(
     curriculum=curriculum,
     sim=SimulationCfg(
       nconmax=96,
+      njmax=512,
       nccdmax=4,
       contact_sensor_maxmatch=64,
       mujoco=MujocoCfg(

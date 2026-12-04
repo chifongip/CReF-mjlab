@@ -53,6 +53,7 @@ def test_rl_package_import_has_no_circular_warning() -> None:
 def test_end_to_end_cref_ppo_smoke_and_checkpoint(tmp_path: Path) -> None:
   task_id = "CReF-G1-Full"
   env_cfg = load_env_cfg(task_id, play=False)
+  assert env_cfg.sim.njmax == 512
   env_cfg.scene.num_envs = 32
   env_cfg.scene.terrain.terrain_type = "plane"
   env_cfg.scene.terrain.terrain_generator = None
@@ -66,12 +67,14 @@ def test_end_to_end_cref_ppo_smoke_and_checkpoint(tmp_path: Path) -> None:
   rl_cfg.logger = "tensorboard"
 
   raw_env = ManagerBasedRlEnv(cfg=env_cfg, device="cuda:0")
+  assert raw_env.sim._wp_data.njmax == 512
   vec_env = RslRlVecEnvWrapper(raw_env)
 
   runner_cls = load_runner_cls(task_id) or CReFOnPolicyRunner
   log_dir = tmp_path / "run"
   runner = runner_cls(vec_env, asdict(rl_cfg), log_dir=str(log_dir), device="cuda:0")
   runner.learn(num_learning_iterations=3, init_at_random_ep_len=True)
+  assert int(raw_env.sim._wp_data.nefc.numpy().max()) <= 512
 
   ckpt_path = log_dir / "model_2.pt"
   assert ckpt_path.exists()
