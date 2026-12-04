@@ -53,8 +53,9 @@ from cref_mjlab.mdp import (
   torso_ang_vel_xy_l2,
   torso_orientation_exp,
 )
-from cref_mjlab.mdp.commands import make_cref_command_cfg
+from cref_mjlab.mdp.commands import make_cref_command_cfg, make_cref_terrain_command_cfg
 from cref_mjlab.mdp.curriculums import cref_terrain_levels_vel
+from cref_mjlab.mdp.events import reset_root_state_tile_axis
 from cref_mjlab.mdp.terminations import (
   bad_orientation,
   out_of_terrain_bounds,
@@ -224,7 +225,10 @@ def make_g1_cref_env_cfg(
     ),
     "ang_vel_tracking": RewardTermCfg(
       func=ang_vel_tracking_exp,
-      weight=2.5,
+      # Paper Table I weight (1.5) on obstacle terrain, where tile-axis heading removes
+      # the oblique/turning approach behind the former circling bias; the omni-heading
+      # flat diagnostic keeps the G1-calibrated 2.5.
+      weight=2.5 if flat_only else 1.5,
       params={"command_name": "twist", "sigma_omega": 0.25},
     ),
     "orientation": RewardTermCfg(func=orientation_exp, weight=1.0),
@@ -248,10 +252,13 @@ def make_g1_cref_env_cfg(
       weight=0.5,
       params={
         "sensor_name": "feet_ground_contact",
+        "ray_sensor_name": "foot_pointcloud",
         "command_name": "twist",
         "u_s": 0.1,
         "target_height_m": 0.10,
-        "max_air_time_s": 0.5,
+        "window_x_min": -0.08,
+        "window_x_max": 0.20,
+        "min_progress_speed": 0.2,
         "force_threshold": 1.0,
       },
     ),
@@ -281,7 +288,7 @@ def make_g1_cref_env_cfg(
         "command_name": "twist",
         "u_s": 0.1,
         "threshold_s": 0.5,
-        "max_air_time_s": 0.6,
+        "max_air_time_s": 0.9,
         "overshoot_weight": 0.5,
         "force_threshold": 1.0,
       },
@@ -294,14 +301,14 @@ def make_g1_cref_env_cfg(
     "foot_impact_acc": RewardTermCfg(
       func=FootImpactAccReward,
       weight=-0.5,
-      params={"sensor_name": "feet_ground_contact", "a_0": 25.0},
+      params={"sensor_name": "feet_ground_contact", "a_0": 75.0},
     ),
     "foot_impact_vel": RewardTermCfg(
       func=FootImpactVelReward,
       weight=-1.5,
       params={
         "sensor_name": "feet_ground_contact",
-        "v_0": 0.5,
+        "v_0": 1.0,
         "force_threshold": 1.0,
       },
     ),
@@ -415,8 +422,22 @@ def make_g1_cref_env_cfg(
   if flat_only:
     terrain_cfg = TerrainEntityCfg(terrain_type="plane")
     curriculum: dict[str, CurriculumTermCfg] = {}
+    command_cfg = make_cref_command_cfg()
   else:
     terrain_cfg = make_cref_train_terrain_cfg()
+    command_cfg = make_cref_terrain_command_cfg()
+    # Face a tile axis with a 1.4-1.6 m run-up so concentric obstacles are crossed
+    # head-on; CReFTerrainVelocityCommand locks the heading target to this spawn yaw.
+    events["reset_base"] = EventTermCfg(
+      func=reset_root_state_tile_axis,
+      mode="reset",
+      params={
+        "back_offset_m": 0.6,
+        "lateral_range_m": (-0.25, 0.25),
+        "yaw_jitter_rad": math.radians(15.0),
+        "z_range_m": (0.0, 0.02),
+      },
+    )
     terminations["out_of_terrain_bounds"] = TerminationTermCfg(
       func=out_of_terrain_bounds, time_out=True
     )
@@ -439,7 +460,7 @@ def make_g1_cref_env_cfg(
     ),
     observations=observations,
     actions={"lower_body_pos": G1LowerBodyPdActionCfg(entity_name="robot")},
-    commands={"twist": make_cref_command_cfg()},
+    commands={"twist": command_cfg},
     events=events,
     rewards=rewards,
     terminations=terminations,

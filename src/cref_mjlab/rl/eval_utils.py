@@ -59,6 +59,19 @@ def make_eval_env_and_actor(
   env_cfg.events.pop("randomize_terrain", None)
   if terrain_cfg is not None:
     env_cfg.scene.terrain = terrain_cfg
+    # Table II/III evaluation tracks run along +X from the terrain origin: spawn facing
+    # +X (yaw = 0) instead of the training reset's random/tile-axis yaw.
+    from mjlab.envs import mdp as envs_mdp
+    from mjlab.managers.event_manager import EventTermCfg
+
+    env_cfg.events["reset_base"] = EventTermCfg(
+      func=envs_mdp.reset_root_state_uniform,
+      mode="reset",
+      params={
+        "pose_range": {"x": (0.0, 0.0), "y": (-0.3, 0.3), "z": (0.0, 0.02), "yaw": (0.0, 0.0)},
+        "velocity_range": {},
+      },
+    )
 
   if forward_vx is not None and "twist" in env_cfg.commands:
     cmd_cfg = cast(UniformVelocityCommandCfg, env_cfg.commands["twist"])

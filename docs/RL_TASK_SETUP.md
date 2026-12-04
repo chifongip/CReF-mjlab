@@ -8,7 +8,7 @@ Primary configuration sources:
 - Robot & hardware constants: `src/cref_mjlab/robots/g1.py`, `src/cref_mjlab/assets/robots/g1/g1_model.json`
 - Depth & raycast sensors: `src/cref_mjlab/sensors/depth_buffer.py`, `src/cref_mjlab/sensors/raycast_patterns.py`
 - Rewards & foothold placement: `src/cref_mjlab/mdp/rewards.py`, `src/cref_mjlab/mdp/foothold.py`
-- Commands, terminations, curriculums: `src/cref_mjlab/mdp/commands.py`, `src/cref_mjlab/mdp/terminations.py`, `src/cref_mjlab/mdp/curriculums.py`
+- Commands, events, terminations, curriculums: `src/cref_mjlab/mdp/commands.py`, `src/cref_mjlab/mdp/events.py`, `src/cref_mjlab/mdp/terminations.py`, `src/cref_mjlab/mdp/curriculums.py`
 - Terrains: `src/cref_mjlab/terrains/config.py`, `stairs.py`, `gap.py`, `platform.py`
 - Policy, critic, PPO & eval utils: `src/cref_mjlab/rl/config.py`, `modules.py`, `actor.py`, `ppo.py`, `eval_utils.py`
 
@@ -23,7 +23,7 @@ Primary configuration sources:
 | `CReF-G1-NoGRF` | `no_grf` (matched residual MLP block) | Foothold placement (Eq. 17–23) | Table II / III ablation |
 | `CReF-G1-NoHighwayGate` | `no_highway_gate` (direct GRU readout) | Foothold placement (Eq. 17–23) | Table II / III ablation |
 | `CReF-G1-FCQR` | `full` | FCQR penalty baseline | Fig. 4 foothold comparison |
-| `CReF-G1-Flat` | `full` (Cross-Attn + GRF + GRU + Highway Gate) | Foothold placement (Eq. 17–23) | Flat-plane-only gait diagnostic (identical observations, actions, commands, rewards, and model on `terrain_type="plane"`, no curriculum) |
+| `CReF-G1-Flat` | `full` (Cross-Attn + GRF + GRU + Highway Gate) | Foothold placement (Eq. 17–23) | Flat-plane-only gait diagnostic (`terrain_type="plane"`, no curriculum, keeps omni-heading `0.0–1.0 m/s` command, uniform spawn, and `ang_vel_tracking = 2.5`) |
 
 ---
 
@@ -98,19 +98,19 @@ Four observation groups are output as a `TensorDict`:
 
 ## 6. Commands (`twist`)
 
-Configured via `CReFVelocityCommandCfg` (`UniformVelocityCommandCfg` subclass in `src/cref_mjlab/mdp/commands.py`):
+Obstacle tasks (`CReF-G1-Full`, ablations, `CReF-G1-FCQR`) use `CReFTerrainVelocityCommandCfg` (`src/cref_mjlab/mdp/commands.py`), which enforces a `0.4 m/s` moving speed floor and aligns headings to the concentric square-tile axes `{0, ±π/2, π}` so obstacles are approached head-on rather than diagonally (avoiding `1.41×` wider corner gaps and mid-turn arrivals). `CReF-G1-Flat` uses `CReFVelocityCommandCfg` with `lin_vel_x = (0.0, 1.0)` and omni-directional heading targets.
 
-| Field | Value | Notes |
-| :--- | :--- | :--- |
-| `lin_vel_x` range | `(0.0, 1.0) m/s` | Forward-only traversal (`v_x >= 0`, matching front-facing depth FOV) |
-| `lin_vel_y` range | `(0.0, 0.0) m/s` | Disabled lateral command (`v_y = 0`, locked inert in Viser GUI; lateral drift still penalized by `lin_vel_tracking`) |
-| `ang_vel_z` range | `(-0.5, 0.5) rad/s` | Yaw rate clamp for heading control |
-| `heading` range | `(-pi, pi) rad` | Omni-directional target heading |
-| `resampling_time_range` | `(4.0, 8.0) s` | Resampled within episodes |
-| `rel_standing_envs` | `0.1` | 10% zero-velocity standing environments |
-| `rel_heading_envs` | `1.0` | 100% of moving environments track a closed-loop target heading |
-| `rel_forward_envs` | `0.0` | Disabled so MJLab does not turn off heading lock on forward envs |
-| `heading_command` | `True` | Closed-loop heading control (`heading_control_stiffness = 0.5`) |
+| Field | Obstacle Tasks | `CReF-G1-Flat` | Notes |
+| :--- | :--- | :--- | :--- |
+| `lin_vel_x` range | `(0.4, 1.0) m/s` | `(0.0, 1.0) m/s` | Forward-only moving range (matching front-facing depth FOV); `0.4 m/s` floor prevents low-speed stalling |
+| `lin_vel_y` range | `(0.0, 0.0) m/s` | `(0.0, 0.0) m/s` | Disabled lateral command (locked inert in Viser GUI; lateral drift still penalized by `lin_vel_tracking`) |
+| `ang_vel_z` range | `(-0.5, 0.5) rad/s` | `(-0.5, 0.5) rad/s` | Yaw rate clamp for heading control |
+| `heading` / `heading_jitter_rad` | Episode spawn yaw (`axis ± 15°`), mid-episode `axis ± 15°` | `(-pi, pi) rad` | Locked to spawn yaw on reset (no initial turning arc); stays within `±15°` of the episode tile axis on resamples |
+| `resampling_time_range` | `(4.0, 8.0) s` | `(4.0, 8.0) s` | Resampled within episodes |
+| `rel_standing_envs` | `0.1` | `0.1` | 10% zero-velocity standing environments |
+| `rel_heading_envs` | `1.0` | `1.0` | 100% of moving environments track a closed-loop target heading |
+| `rel_forward_envs` | `0.0` | `0.0` | Disabled so MJLab does not turn off heading lock on forward envs |
+| `heading_command` | `True` | `True` | Closed-loop heading control (`heading_control_stiffness = 0.5`) |
 
 ---
 
@@ -121,11 +121,11 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | Term Name | Expression / Implementation | Weight | Key Constants / Notes |
 | :--- | :--- | :---: | :--- |
 | `lin_vel_tracking` | $\exp(-(\mathbb{I}_s \|e_v\|_1 + (1-\mathbb{I}_s)\|e_v\|_2^2)/\sigma_v)$ | `2.5` | $\sigma_v = 0.25$, $v_s = 0.2\text{ m/s}$ |
-| `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `2.5` | $\sigma_\omega = 0.25$ (G1-calibrated from `1.5` to prevent circling bias) |
+| `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `1.5` (`2.5` flat) | $\sigma_\omega = 0.25$; restored to paper Table I (`1.5`) on obstacle tasks once tile-axis heading removed the oblique circling bias |
 | `orientation` | $\exp(-10 \|r_{xy}^{\text{grav}}\|_2)$ | `1.0` | Pelvis projected gravity XY norm |
 | `torso_orientation` | $\exp(-(\|r_{xy}^{\text{grav, torso}}\|_2^2 + q_{\text{waist\_yaw}}^2)/0.05)$ | `1.0` | G1 `torso_link` uprightness + `waist_yaw_joint` alignment (from `RPL-mjlab`) |
 | `feet_contact` | $\mathbb{I}_{\text{stand}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | $u_s = 0.1\text{ m/s}$, 10-step (`0.2 s`) single-foot history with 2-step OR `contact_filt` on `|F_z| > 1 N` |
-| `feet_swing_clearance` | $\mathbb{I}_{\text{moving}}\mathbb{I}_{\text{single}}\mathbb{I}(T_{\text{air}} \le 0.5)\operatorname{clamp}(z^{\text{swing}} - z^{\text{stance}}, 0, h)/h$ | `0.5` | G1 dense single-support clearance (`FeetSwingClearanceReward`), `h = 0.10 m`, `max_air_time_s = 0.5 s`, 2-step OR `contact_filt` on `|F_z| > 1 N` |
+| `feet_swing_clearance` | $\mathbb{I}_{\text{moving}}\mathbb{I}_{\text{single}}\mathbb{I}(\max(v_{\text{fwd}}, v_{\text{up}}) \ge 0.2)\operatorname{clamp}(z^{\text{sole}} - \max_k z_k^{\text{terr}}, 0, h)/h$ | `0.5` | G1 terrain-relative single-support clearance (`FeetSwingClearanceReward`) over `foot_pointcloud` rays `x ∈ [-0.08, 0.20] m`, `h = 0.10 m`, `min_progress_speed = 0.2 m/s`, 2-step OR `contact_filt` on `|F_z| > 1 N` |
 | `feet_y_distance` | $\exp(-10 \|d_y^{\text{feet}} - 0.24\|)$ | `0.1` | Yaw-invariant lateral ankle separation |
 | `foothold_placement` | $\sum_f I_{\text{td}}^f \exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `3.0` | G1-calibrated weight (`s_xz = 0.05 m` kept); replaced by `foothold_fcqr` (`-2.0`, `foot_radius = 0.12 m`) in `CReF-G1-FCQR` |
 | `base_height` | $\exp(-10 \|(z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.75\|)$ (Eq. 5) | `0.8` | Support threshold $|F_z^f| > 1\text{ N}$; zero-contact fallback $\min(z^f)$ |
@@ -135,10 +135,10 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-3e-4` | 15 controlled lower-body joints (G1-calibrated from `-1e-3`) |
 | `action_rate` | $\|a_t - a_{t-1}\|^2$ | `-0.01` | First-order action difference |
 | `action_smoothness` | $\|a_t - 2a_{t-1} + a_{t-2}\|^2$ | `-0.01` | Second-order action difference |
-| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f ([0.5 - T_{\text{air}}^f]_+ + 0.5[T_{\text{air}}^f - 0.6]_+)$ | `-8.0` | `FeetAirTimeReward`: two-sided `[0.5, 0.6] s` deadband (`overshoot_weight = 0.5`), 2-step OR `contact_filt` on `|F_z| > 1 N`, moving-command gate `||u_cmd|| >= 0.1` |
+| `feet_air_time` | $\sum_f \mathbb{I}_{\text{first}}^f ([0.5 - T_{\text{air}}^f]_+ + 0.5[T_{\text{air}}^f - 0.9]_+)$ | `-8.0` | `FeetAirTimeReward`: two-sided `[0.5, 0.9] s` deadband (`overshoot_weight = 0.5`, accommodating long gap/platform strides), 2-step OR `contact_filt` on `|F_z| > 1 N`, moving-command gate `||u_cmd|| >= 0.1` |
 | `foot_slip` | $\sum_f \mathbb{I}(\|F^f\| > 5) \|v_{xyz}^f\|$ | `-0.2` | 3D foot slip speed during `> 5 N` contact (Table I) |
-| `foot_impact_acc` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|\dot{v}_z^f\| - a_0]_+$ | `-0.5` | $a_0 = 25.0\text{ m/s}^2$ |
-| `foot_impact_vel` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [v_{\text{imp},z}^f - v_0]_+$ | `-1.5` | `FootImpactVelReward`: $v_0 = 0.5\text{ m/s}$, pre-impact $\max(|v_{z,t-1}^f|, |v_{z,t}^f|)$ at touchdown |
+| `foot_impact_acc` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|\dot{v}_z^f\| - a_0]_+$ | `-0.5` | $a_0 = 75.0\text{ m/s}^2$ (`≈ 1.5 m/s` touchdown at `50 Hz`, preventing step-down over-penalization) |
+| `foot_impact_vel` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [v_{\text{imp},z}^f - v_0]_+$ | `-1.5` | `FootImpactVelReward`: $v_0 = 1.0\text{ m/s}$, pre-impact $\max(|v_{z,t-1}^f|, |v_{z,t}^f|)$ at touchdown |
 | `dof_pos_limits` | $\sum_j ([q_j^{\min} - q_j]_+ + [q_j - q_j^{\max}]_+)$ | `-10.0` | Soft limits (`0.95` factor) on 15 lower-body DoFs |
 | `dof_vel_limits` | $\sum_j [\|\dot{q}_j\| - \dot{q}_j^{\max}]_+$ | `-0.6` | Velocity limits from `g1_model.json` on 15 DoFs |
 | `hip_pos` | $\sum_{j \in \mathcal{J}_{\text{hip } x/z}} (q_j - q_j^0)^2$ | `-1.5` | Left/right hip roll & yaw joints (G1-calibrated from `-7.0`) |
@@ -158,7 +158,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 
 ### Training Terrain Grid (`make_cref_train_terrain_cfg`)
 - Omni-directional obstacle curriculum grid matching `RPL-mjlab` & CReF Fig. 3: **10 difficulty rows × 4 obstacle columns** (no dedicated flat column), `8.0 m × 8.0 m` active square tiles + `1.0 m` flat connectors (`9.0 m × 9.0 m` pitch), outer border `2.0 m`, `max_init_terrain_level = 0`.
-- Robot spawns at the tile center `(4.0, 4.0, center_z)` on a `2.0 m × 2.0 m` central platform (`reset_base` uniform `x, y ∈ [-0.6, 0.6] m`, `yaw ∈ [-π, π]`) so turning in any direction requires traversing the terrain.
+- Robot spawns on the `2.0 m × 2.0 m` central platform (`reset_root_state_tile_axis`): faces a sampled tile axis `k·π/2 ± 15°` and starts `0.6 m` behind the tile center along that heading (`±0.25 m` lateral), giving a `1.4–1.6 m` straight run-up to the first obstacle without an initial turning arc.
 
 | Terrain Type | Proportion | Parameter Range (Difficulty `0.0 -> 1.0`) | Geometry Details |
 | :--- | :---: | :--- | :--- |
@@ -184,7 +184,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 
 | Event Name | Mode | Function | Parameters |
 | :--- | :--- | :--- | :--- |
-| `reset_base` | `reset` | `reset_root_state_uniform` | `x, y ∈ [-0.6, 0.6] m`, `z ∈ [0.0, 0.02] m`, `yaw ∈ [-pi, pi] rad` |
+| `reset_base` | `reset` | `reset_root_state_tile_axis` (`reset_root_state_uniform` on flat) | Obstacle tasks: `back_offset_m = 0.6`, `lateral ∈ [-0.25, 0.25] m`, `z ∈ [0.0, 0.02] m`, `yaw = k·π/2 ± 15°`; flat task: `x, y ∈ [-0.6, 0.6] m`, `z ∈ [0.0, 0.02] m`, `yaw ∈ [-π, π]` |
 | `reset_robot_joints` | `reset` | `reset_joints_by_offset` | `position_range = (-0.05, 0.05) rad`, `velocity_range = (0.0, 0.0)` |
 | `push_robot` | `interval` (`5.0–10.0 s`) | `push_by_setting_velocity` | `v_x, v_y ∈ [-0.4, 0.4] m/s`, `v_z ∈ [-0.2, 0.2] m/s`, `roll, pitch ∈ [-0.3, 0.3] rad/s`, `yaw ∈ [-0.4, 0.4] rad/s` |
 | `foot_friction` | `startup` | `dr.geom_friction` | `r"^(left\|right)_foot[1-7]_collision$"`, `operation="abs"`, `ranges=(0.4, 1.2)`, `shared_random=True` |
@@ -224,7 +224,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
   - Proprio tokenizer $\mathcal{P}_\phi$: MLP `57 → 128 → 128` (ELU).
   - **Cross-Modal Attention**: Single-projection 4-head `nn.MultiheadAttention(embed_dim=128, num_heads=4, bias=False)` (`head_dim=32`) with `q = LN(e_p)` and `k = v = LN(z_d)` $\to x_t \in \mathbb{R}^{256}$ (matching Eq. 9–11 without duplicate Q/K/V linear layers).
   - **Contact & Foothold Detection**: Uses `foot_vertical_contact_mask` (`|F_z^f| > threshold`) for MuJoCo `netforce` primary→secondary sign, and `ElevatedGridPatternCfg` vertical ray origins (`+1.5 m` on `foot_pointcloud`, `+1.0 m` on `terrain_scan`) so elevated treads/platforms are always struck from above.
-  - **Evaluation Utilities (`cref_mjlab.rl.eval_utils`)**: Configures fixed forward commands in `env_cfg.commands["twist"]` prior to env construction, tracks pre-reset traversal displacement before `vec_env.step()` auto-resets, and exports evaluation helpers cleanly for standalone scripts in `scripts/`.
+  - **Evaluation Utilities (`cref_mjlab.rl.eval_utils`)**: Configures fixed forward commands in `env_cfg.commands["twist"]` and aligns `reset_base` to `+X` (`yaw = 0`, `y ∈ [-0.3, 0.3] m`) for linear evaluation tracks prior to env construction, tracks pre-reset traversal displacement before `vec_env.step()` auto-resets, and exports evaluation helpers cleanly for standalone scripts in `scripts/`.
   - GRF: `LayerNorm(256) → Linear(256, 256) → ELU → Linear(256, 512)` $\to c_t, g_t \in \mathbb{R}^{256}$.
   - Recurrent Fusion: `GRU(256, 256) → Linear(256, 256, bias=False)` + Highway Gate `Linear(512, 256) + Sigmoid`.
   - Policy Head: MLP `[512, 256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.

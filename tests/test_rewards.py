@@ -182,7 +182,8 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
     assert torch.allclose(at_term(mock_env), torch.zeros(2))
   mock_env.scene["feet_ground_contact"].data.force = planted
   assert torch.allclose(at_term(mock_env), torch.zeros(2), atol=1e-6)
-  # Prolonged 1.0 s flamingo hesitation (50 steps in air) -> overshoot 0.5 * (1.0 - 0.6) = 0.20.
+  # Prolonged 1.0 s flamingo hesitation (50 steps in air) -> overshoot 0.5 * (1.0 - 0.6) = 0.20
+  # (unit test uses the term's 0.6 s default; the task config raises the ceiling to 0.9 s).
   mock_env.scene["feet_ground_contact"].data.force = foot0_air
   for _ in range(50):
     assert torch.allclose(at_term(mock_env), torch.zeros(2))
@@ -213,53 +214,6 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
   assert torch.allclose(fc_term(mock_env), torch.tensor([1.0, 1.0]))
 
-  # FeetSwingClearanceReward: single-support dense clearance gated to moving cmds, 2-step filter,
-  # and max_air_time_s cap to prevent flamingo hovering.
-  sc_cfg = SimpleNamespace(
-    params={
-      "sensor_name": "feet_ground_contact",
-      "command_name": "twist",
-      "u_s": 0.1,
-      "target_height_m": 0.10,
-      "max_air_time_s": 0.5,
-      "force_threshold": 1.0,
-    }
-  )
-  sc_term = FeetSwingClearanceReward(sc_cfg, mock_env)  # type: ignore[arg-type]
-  # Double support -> 0.0 for both envs.
-  mock_env.scene["feet_ground_contact"].data.force = planted
-  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
-  # 1-step unload chatter -> contact_filt stays double-support -> 0.0.
-  mock_env.scene["feet_ground_contact"].data.force = foot0_air
-  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
-  # 2nd unloaded step confirms single-support: env 0 (moving, dz=0.05/0.10) -> 0.5; env 1 (standing) -> 0.0.
-  assert torch.allclose(sc_term(mock_env), torch.tensor([0.5, 0.0]), atol=1e-6)
-  # Clamping at target_height_m=0.10 when env 1 moves too (dz=0.17 -> 1.0).
-  cmd_buf[1, 2] = 0.5  # turning in place counts as moving
-  assert torch.allclose(sc_term(mock_env), torch.tensor([0.5, 1.0]), atol=1e-6)
-  # Holding foot in air past max_air_time_s=0.50 s (25 filtered steps total -> 26th step = 0.52 s) drops to 0.0.
-  for _ in range(23):
-    assert torch.allclose(sc_term(mock_env), torch.tensor([0.5, 1.0]), atol=1e-6)
-  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
-  # Reset contact restores clearance on the next valid swing.
-  mock_env.scene["feet_ground_contact"].data.force = planted
-  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
-  mock_env.scene["feet_ground_contact"].data.force = foot0_air
-  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
-  # Descending swing (z_swing < z_stance) clamps cleanly at 0.0 (no negative penalty).
-  mock_env.scene["robot"].data.body_link_pos_w = torch.tensor(
-    [
-      [[0.0, 0.12, 0.01], [0.0, -0.12, 0.10]],
-      [[0.0, 0.12, 0.20], [0.0, -0.12, 0.03]],
-    ]
-  )
-  assert torch.allclose(sc_term(mock_env), torch.tensor([0.0, 1.0]), atol=1e-6)
-  # Two-foot flight (both unloaded for 2 steps) -> single_contact is False -> 0.0 (no jumping exploit).
-  mock_env.scene["feet_ground_contact"].data.force = torch.zeros(2, 2, 3)
-  sc_term(mock_env)  # 1st step still sees foot 1 via prev_raw
-  assert torch.allclose(sc_term(mock_env), torch.zeros(2))
-  cmd_buf[1, 2] = 0.0
-
   # Restore vel_w & force for FootImpactAccReward check.
   mock_env.scene["robot"].data.body_link_lin_vel_w = vel_w
   mock_env.scene["feet_ground_contact"].data.force = force
@@ -271,6 +225,116 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   mock_env.scene["robot"].data.body_link_lin_vel_w = torch.zeros(2, 2, 3)
   acc_second = acc_term(mock_env)
   assert torch.allclose(acc_second, torch.tensor([75.0, 35.0]), atol=1e-5)
+
+
+def test_feet_swing_clearance_terrain_relative_with_progress_guard() -> None:
+  from types import SimpleNamespace
+
+  # 4 rays per foot at foot-frame x = [-0.08, 0.0, 0.16, 0.50]; window [-0.08, 0.20] keeps 0..2.
+  local_offsets = torch.tensor(
+    [[-0.08, 0.0, 1.5], [0.0, 0.0, 1.5], [0.16, 0.0, 1.5], [0.50, 0.0, 1.5]]
+  )
+  hit_pos_w = torch.zeros(2, 8, 3)
+  # Env 1, foot 0: riser (0.20 m) at x = 0.16 inside window, 0.40 m tread at x = 0.50 outside it.
+  hit_pos_w[1, 2, 2] = 0.20
+  hit_pos_w[1, 3, 2] = 0.40
+  distances = torch.ones(2, 8)
+  ray_data = SimpleNamespace(hit_pos_w=hit_pos_w, distances=distances)
+
+  class _Robot:
+    def __init__(self) -> None:
+      self.data = SimpleNamespace(
+        site_pos_w=torch.tensor(
+          [[[0.0, 0.12, 0.05], [0.0, -0.12, 0.0]], [[0.0, 0.12, 0.15], [0.0, -0.12, 0.0]]]
+        ),
+        body_link_lin_vel_w=torch.tensor(
+          [[[0.5, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.5, 0.0, 0.0], [0.0, 0.0, 0.0]]]
+        ),
+        root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]),
+      )
+
+    def find_bodies(self, names, preserve_order=True):
+      del names, preserve_order
+      return [0, 1], ("left_ankle_roll_link", "right_ankle_roll_link")
+
+    def find_sites(self, names, preserve_order=True):
+      del names, preserve_order
+      return [0, 1], ("left_foot_center", "right_foot_center")
+
+  planted = torch.tensor(
+    [[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]], [[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]]
+  )
+  foot0_air = torch.tensor(
+    [[[0.0, 0.0, -0.3], [0.0, 0.0, -200.0]], [[0.0, 0.0, -0.3], [0.0, 0.0, -200.0]]]
+  )
+  contact = SimpleNamespace(data=SimpleNamespace(force=planted))
+  cmd_buf = torch.tensor([[0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
+  robot = _Robot()
+  mock_env = SimpleNamespace(
+    num_envs=2,
+    step_dt=0.02,
+    device="cpu",
+    command_manager=SimpleNamespace(get_command=lambda name: cmd_buf),
+    scene={
+      "robot": robot,
+      "feet_ground_contact": contact,
+      "foot_pointcloud": SimpleNamespace(
+        num_rays_per_frame=4, _local_offsets=local_offsets, data=ray_data
+      ),
+    },
+  )
+  cfg = SimpleNamespace(
+    params={
+      "sensor_name": "feet_ground_contact",
+      "ray_sensor_name": "foot_pointcloud",
+      "command_name": "twist",
+      "u_s": 0.1,
+      "target_height_m": 0.10,
+      "window_x_min": -0.08,
+      "window_x_max": 0.20,
+      "min_progress_speed": 0.2,
+      "force_threshold": 1.0,
+    }
+  )
+  term = FeetSwingClearanceReward(cfg, mock_env)  # type: ignore[arg-type]
+  assert term.window_mask.tolist() == [True, True, True, False]
+
+  # Double support -> 0; first unloaded step is masked by the 2-step contact filter.
+  assert torch.allclose(term(mock_env), torch.zeros(2))
+  contact.data.force = foot0_air
+  assert torch.allclose(term(mock_env), torch.zeros(2))
+  # Env 0 flat: 5 cm / 10 cm -> 0.5. Env 1: sole 0.15 m is below the 0.20 m riser -> 0.0
+  # (the old stance-foot-relative form would have paid 1.0 here).
+  assert torch.allclose(term(mock_env), torch.tensor([0.5, 0.0]), atol=1e-6)
+  # Env 1 lifts 5 cm above the riser lip -> 0.5; the 0.40 m tread outside the window is ignored.
+  robot.data.site_pos_w[1, 0, 2] = 0.25
+  assert torch.allclose(term(mock_env), torch.tensor([0.5, 0.5]), atol=1e-6)
+  # Gap pit: all env 0 foot 0 rays miss -> treated as infinitely deep -> saturates at 1.0.
+  distances[0, :4] = -1.0
+  assert torch.allclose(term(mock_env), torch.tensor([1.0, 0.5]), atol=1e-6)
+  distances[0, :4] = 1.0
+  # Hovering swing foot (no forward / upward progress) earns nothing.
+  robot.data.body_link_lin_vel_w = torch.zeros(2, 2, 3)
+  assert torch.allclose(term(mock_env), torch.zeros(2))
+  # Pure upward lift (e.g. in front of a riser) counts as progress.
+  robot.data.body_link_lin_vel_w[:, 0, 2] = 0.3
+  assert torch.allclose(term(mock_env), torch.tensor([0.5, 0.5]), atol=1e-6)
+  # Backward foot motion along a yawed (+90 deg) heading is not progress: v_fwd = -0.5 along +Y.
+  robot.data.body_link_lin_vel_w = torch.tensor(
+    [[[0.0, -0.5, 0.0], [0.0, 0.0, 0.0]], [[0.0, 0.5, 0.0], [0.0, 0.0, 0.0]]]
+  )
+  robot.data.root_link_quat_w = torch.tensor(
+    [[0.7071068, 0.0, 0.0, 0.7071068], [0.7071068, 0.0, 0.0, 0.7071068]]
+  )
+  assert torch.allclose(term(mock_env), torch.tensor([0.0, 0.5]), atol=1e-6)
+  # Standing command -> 0.
+  cmd_buf.zero_()
+  assert torch.allclose(term(mock_env), torch.zeros(2))
+  cmd_buf[:, 0] = 0.5
+  # Two-foot flight -> not single support -> 0 (after the filter drops the stance foot).
+  contact.data.force = torch.zeros(2, 2, 3)
+  term(mock_env)
+  assert torch.allclose(term(mock_env), torch.zeros(2))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")
@@ -309,14 +373,18 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "stumble",
   }
   assert set(cfg.rewards.keys()) == expected_terms
-  assert cfg.rewards["ang_vel_tracking"].weight == pytest.approx(2.5)
+  assert cfg.rewards["ang_vel_tracking"].weight == pytest.approx(1.5)
   assert cfg.rewards["feet_air_time"].weight == pytest.approx(-8.0)
-  assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.6)
+  assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.9)
   assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(3.0)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.05)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
-  assert cfg.rewards["feet_swing_clearance"].params["max_air_time_s"] == pytest.approx(0.5)
+  assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params
+  assert cfg.rewards["feet_swing_clearance"].params["min_progress_speed"] == pytest.approx(0.2)
+  assert cfg.rewards["foot_impact_vel"].params["v_0"] == pytest.approx(1.0)
+  assert cfg.rewards["foot_impact_acc"].params["a_0"] == pytest.approx(75.0)
+  assert load_env_cfg("CReF-G1-Flat").rewards["ang_vel_tracking"].weight == pytest.approx(2.5)
   assert cfg.rewards["hip_pos"].weight == pytest.approx(-1.5)
   assert cfg.rewards["ankle_pos"].weight == pytest.approx(-2.0)
   assert cfg.rewards["joint_vel"].weight == pytest.approx(-3e-4)

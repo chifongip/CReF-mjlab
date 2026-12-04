@@ -25,25 +25,35 @@ Training full terrain with the initial G1 calibration unlocked leg lifting and o
 - **One-leg hesitation ("flamingo exploit")**: Without an air-time cap, `feet_swing_clearance` (`+0.5/s`) paid indefinitely while hovering one leg, and uncapped `feet_air_time` (`-8.0 * (0.5 - T_air)`) awarded a **positive bonus** for `T_air > 0.5 s` (`24–43%` of swings `> 0.5 s` on `stand`, `lin_slow`, `turn_pos`, `turn_neg`, and `sidewalk`; `14–22.5%` of single-support time hovering `> 0.5 s` on `platform`/`turn_neg`).
 - **Flat-pad circling & stuck action noise (`Policy/mean_std = 0.408`)**: On obstacle terrain, `entropy_coef = 0.005` stalled `Policy/mean_std` at `0.408` across iterations 250–5,000, doubling training-time yaw error (`|e_wz|: 0.48 → 0.93–1.00 rad/s`), cutting `gap` survival (`93.8% → 81.2%`), and encouraging a `+0.21 rad/s` left-turn bias (`ang_vel_tracking = 0.428 / 1.50`, `44–50%` circling inside `r < 1 m` on `gap`/`platform`).
 
+### Obstacle-Traversal Conflict Resolution (Command, Spawn, and Reward Alignment)
+Auditing the post-refinement obstacle-training setup exposed six structural conflicts that prevented high leg lift (`20–40 cm`) and long strides (`0.75 m` gaps) from emerging during terrain curriculum training:
+- **Oblique crossing & mid-turn arrival**: Random headings `[-π, π]` on concentric square rings made gaps effectively `w / cos θ` wide (up to `1.06 m` for a `0.75 m` gap) and brought robots to the first obstacle mid-turn; random `±0.6 m` spawn left as little as `0.4 m` of run-up from a standing start. Replaced on obstacle tasks with `CReFTerrainVelocityCommand` (`lin_vel_x = (0.4, 1.0)`, episode tile-axis heading locked to spawn yaw with `±15°` mid-episode jitter) and `reset_root_state_tile_axis` (`0.6 m` back-offset for `1.4–1.6 m` run-up), allowing `ang_vel_tracking` to return to paper Table I (`1.5`).
+- **`foot_impact_acc` 50 Hz finite-difference amplification**: Because MuJoCo resolves contact impulses within physics substeps, a touchdown at vertical speed `v` reads as `|v̇_z| ≈ v / 0.02 s`. Setting `a_0 = 25 m/s²` effectively capped landing speed at `0.5 m/s` with slope `0.5 × 50 = 25` per `m/s` (`~17×` stronger than `foot_impact_vel` at `1.5`), heavily penalizing `20 cm` stair descents and gap landings. Recalibrated `a_0 = 75.0 m/s²` (`≈ 1.5 m/s` at `50 Hz`) and `v_0 = 1.0 m/s` (both unspecified in the paper).
+- **Air-time ceiling blocking gap strides**: Capping `feet_air_time` at `max_air_time_s = 0.6 s` penalized the `0.75–0.9 s` swing required to cross `0.75 m` gaps at `0.4–0.7 m/s`; raised the deadband ceiling to `0.9 s`.
+- **Stance-relative clearance ceiling below stair risers**: Measuring `feet_swing_clearance` against `z_stance` with a `10 cm` cap gave zero gradient to lift above `20 cm` risers or `40 cm` platforms, and cutting off at `0.5 s` conflicted with gap swings. Reworked to measure sole clearance above the highest terrain point under/ahead of the foot (`foot_pointcloud` window `x ∈ [-0.08, 0.20] m`), replacing the air-time cap with a progress-speed guard (`max(v_fwd, v_up) >= 0.2 m/s`) that still rejects stationary one-leg hovering.
+
 ---
 
 ## 2. Hyperparameter Summary (Paper Table I vs. G1-Calibrated Setup)
 
-Implemented in [rewards.py](../src/cref_mjlab/mdp/rewards.py), [g1_cref_env_cfg.py](../src/cref_mjlab/tasks/g1_cref_env_cfg.py), and [config.py](../src/cref_mjlab/rl/config.py):
+Implemented in [rewards.py](../src/cref_mjlab/mdp/rewards.py), [commands.py](../src/cref_mjlab/mdp/commands.py), [events.py](../src/cref_mjlab/mdp/events.py), [g1_cref_env_cfg.py](../src/cref_mjlab/tasks/g1_cref_env_cfg.py), and [config.py](../src/cref_mjlab/rl/config.py):
 
 | Parameter / Reward Term | Paper Table I (AGIBOT X2) | G1-Calibrated Value | Classification | Rationale |
 | :--- | :---: | :---: | :--- | :--- |
-| `ang_vel_tracking` | `1.5` | **`2.5`** | Weight Adaptation | Matches `lin_vel_tracking = 2.5` to penalize the `+0.21 rad/s` yaw bias and flat-pad circling without modifying terrain geometry. |
-| `feet_air_time` | `-2.5`, `(0.5 - T_air)` | **`-8.0`**, `[0.5 - T_air]_+ + 0.5 [T_air - 0.6]_+` | Weight + Deadband Adaptation | Matches van Marum et al. [3]'s `~5–6×` ratio to `feet_contact` (`1.5`) while staying below the `-50.0` fall trap; two-sided deadband removes the positive `T_air > 0.5 s` flamingo bonus and penalizes both shuffling (`< 0.5 s`) and stalling (`> 0.6 s`). |
+| `ang_vel_tracking` | `1.5` | **`1.5`** (`2.5` flat) | Restored to Paper | Tile-axis heading removes oblique/turning circling on obstacle tasks; flat omni-heading diagnostic retains `2.5`. |
+| `feet_air_time` | `-2.5`, `(0.5 - T_air)` | **`-8.0`**, `[0.5 - T_air]_+ + 0.5 [T_air - 0.9]_+` | Weight + Deadband Adaptation | Preserves shuffling prevention (`< 0.5 s`) and zero flamingo bonus while raising the overshoot ceiling to `0.9 s` so long gap/platform strides are not penalized. |
 | `foothold_placement` | `2.0` (`s_xz` unspec.) | **`3.0`** (**`s_xz = 0.05 m`** kept) | Weight Adaptation | Preserves $w_{\text{fh}} = 3.0 < 0.45\,|w_{\text{air}}| = 3.6$ and `s_xz = 0.05 m` (already achieving `1.7–2.1 cm` median foothold error in forward walking). |
-| `feet_swing_clearance` | *(Not in Table I)* | **`+0.5`** (`h_target = 0.10 m`, `max_air_time_s = 0.5 s`) | G1 Dense Addition | Non-negative single-support clearance reward (formula below), capped to `T_air <= 0.5 s` so hovering one leg cannot farm clearance reward. |
+| `feet_swing_clearance` | *(Not in Table I)* | **`+0.5`** (`h_target = 0.10 m`, terrain-relative `x ∈ [-0.08, 0.20] m`, `v_prog >= 0.2 m/s`) | G1 Dense Addition | Non-negative single-support clearance above the terrain under/ahead of the swing foot; progress guard blocks hovering without cutting off long gap swings. |
+| `foot_impact_acc` | `-0.5` (`a_0` unspec.) | **`-0.5`**, **`a_0 = 75.0 m/s²`** | Unspecified Threshold | Accounts for `50 Hz` finite-difference scaling (`≈ 1.5 m/s` touchdown) so step-downs and gap landings are not over-penalized. |
+| `foot_impact_vel` | `-1.5` (`v_0` unspec.) | **`-1.5`**, **`v_0 = 1.0 m/s`** | Unspecified Threshold | Permits normal `20–40 cm` step-down landing speeds while still penalizing heavy stomping. |
 | `hip_pos` | `-7.0` | **`-1.5`** | Weight Adaptation | Aligns with Unitree G1 RL norms (`unitree_rl_gym`: `-1.0`), unlocking `hip_roll` for lateral steps and `hip_yaw` for turning pivots. |
 | `ankle_pos` | `-10.0` | **`-2.0`** | Weight Adaptation | Unblocks ankle-roll compliance during single-support weight shift and lateral movement. |
-| `joint_vel` | `-1e-3` | **`-3e-4`** | Weight Adaptation | Reduces the `#1` swing-suppressing penalty (`-0.20/s` $\to$ `~-0.06/s`) so knee/hip flexion for `10+ cm` lift is not penalized harder than shuffling. |
+| `joint_vel` | `-1e-3` | **`-3e-4`** | Weight Adaptation | Reduces the `#1` swing-suppressing penalty (`-0.20/s` $\to$ `~-0.06/s`) so knee/hip flexion for high lift is not penalized harder than shuffling. |
 | `PPO entropy_coef` | *(Unspecified)* | **`0.002`** *(was `0.005`)* | PPO Tuning | Prevents `Policy/mean_std` from stalling at `~0.41` on noisier obstacle returns, cutting stochastic yaw/action jitter. |
+| Terrain command & spawn | *(Unspecified)* | **`lin_vel_x = (0.4, 1.0)`**, tile-axis heading `±15°`, `0.6 m` back-offset spawn | Unspecified Setting | Eliminates low-speed stalling, oblique `1.41×` corner gaps, mid-turn obstacle arrivals, and `0.4 m` standing-start run-ups. |
 
 ### Unchanged Terms (Preserved Verbatim)
-- `lin_vel_tracking = 2.5`, `orientation = 1.0`, `torso_orientation = 1.0`, `feet_contact = 1.5` (`window_s = 0.20 s`, 2-step OR `contact_filt`), `feet_y_distance = 0.1`, `base_height = 0.8` (`0.75 m`), `lin_vel_z = -1.0`, `ang_vel_xy = -0.05`, `torso_ang_vel_xy = -0.2`, `action_rate = -0.01`, `action_smoothness = -0.01`, `foot_slip = -0.2`, `foot_impact_acc = -0.5`, `foot_impact_vel = -1.5`, `dof_pos_limits = -10.0`, `dof_vel_limits = -0.6`, `stumble = -10.0`.
+- `lin_vel_tracking = 2.5`, `orientation = 1.0`, `torso_orientation = 1.0`, `feet_contact = 1.5` (`window_s = 0.20 s`, 2-step OR `contact_filt`), `feet_y_distance = 0.1`, `base_height = 0.8` (`0.75 m`), `lin_vel_z = -1.0`, `ang_vel_xy = -0.05`, `torso_ang_vel_xy = -0.2`, `action_rate = -0.01`, `action_smoothness = -0.01`, `foot_slip = -0.2`, `dof_pos_limits = -10.0`, `dof_vel_limits = -0.6`, `stumble = -10.0`.
 - Foothold extraction parameters: `window_x_steps = 7`, `window_y_steps = 3`, `min_points_per_window = 21`, `r_th = 0.015`, `eta_th = 0.95`, `recess_margin = 0.55`, `forward_eps = 1e-4`, `s_xz = 0.05`, `min_cmd_speed = 0.1` (`v_x_cmd >= 0.1`).
 
 ---
@@ -52,14 +62,14 @@ Implemented in [rewards.py](../src/cref_mjlab/mdp/rewards.py), [g1_cref_env_cfg.
 
 Defined in [rewards.py](../src/cref_mjlab/mdp/rewards.py):
 
-$$r_{\text{clearance}} = \mathbb{I}\!\left(\|u^{\text{cmd}}\|_2 \ge u_s\right) \cdot \mathbb{I}\!\left(\sum_{f \in \{L,R\}} c_{\text{filt}}^f = 1\right) \cdot \mathbb{I}\!\left(T_{\text{air}}^{\text{swing}} \le 0.5\text{ s}\right) \cdot \frac{\operatorname{clamp}\!\left(z^{\text{swing}} - z^{\text{stance}},\; 0,\; h_{\text{target}}\right)}{h_{\text{target}}}$$
+$$r_{\text{clearance}} = \mathbb{I}\!\left(\|u^{\text{cmd}}\|_2 \ge u_s\right) \cdot \mathbb{I}\!\left(\sum_{f \in \{L,R\}} c_{\text{filt}}^f = 1\right) \cdot \mathbb{I}\!\left(\max(v_{\text{fwd}}^{\text{swing}}, v_z^{\text{swing}}) \ge 0.2\text{ m/s}\right) \cdot \frac{\operatorname{clamp}\!\left(z^{\text{sole}} - \max_{k \in \mathcal{W}} z_k^{\text{terr}},\; 0,\; h_{\text{target}}\right)}{h_{\text{target}}}$$
 
-$$r_{\text{air}} = \sum_{f \in \{L,R\}} \mathbb{I}_{\text{first}}^f \cdot \mathbb{I}_{\text{moving}} \cdot \Big([0.5 - T_{\text{air}}^f]_+ + 0.5\,[T_{\text{air}}^f - 0.6]_+\Big), \qquad w_{\text{air}} = -8.0$$
+$$r_{\text{air}} = \sum_{f \in \{L,R\}} \mathbb{I}_{\text{first}}^f \cdot \mathbb{I}_{\text{moving}} \cdot \Big([0.5 - T_{\text{air}}^f]_+ + 0.5\,[T_{\text{air}}^f - 0.9]_+\Big), \qquad w_{\text{air}} = -8.0$$
 
 Key properties:
 - **Contact-filter consistent**: uses the exact same 2-step OR `contact_filt` (`|F_z| > 1.0 N`) as `FeetContactReward`.
-- **Exploit-free**: `r_clearance` returns `0.0` during standing (`||u_cmd|| < 0.1`), double-support (`sum = 2`), two-foot flight/jumping (`sum = 0`), descending swing below `z_stance`, and one-leg hovering past `0.5 s`; `r_air` awards zero bonus for `T_air > 0.5 s` and penalizes stalling past `0.6 s`.
-- **Terrain-invariant**: measures height relative to the grounded stance foot (`z_stance`), matching CReF Eq. (5) and working seamlessly on flat ground, stairs, gaps, and platforms.
+- **Exploit-free & stride-friendly**: `r_clearance` returns `0.0` during standing (`||u_cmd|| < 0.1`), double-support (`sum = 2`), two-foot flight/jumping (`sum = 0`), stationary one-leg hovering (`max(v_fwd, v_up) < 0.2 m/s`), and when the sole is below the obstacle lip ahead; `r_air` awards zero bonus for `T_air > 0.5 s` while permitting long gap/platform strides up to `0.9 s`.
+- **Terrain-aware**: evaluates sole height (`left/right_foot_center` site) above the highest terrain hit in `foot_pointcloud` rays spanning foot-frame `x ∈ [-0.08, +0.20] m` (ray misses treated as `-∞`), naturally rewarding lifting over `20 cm` stair risers and `40 cm` platform lips while reducing to plain ground clearance on flat ground.
 
 ---
 

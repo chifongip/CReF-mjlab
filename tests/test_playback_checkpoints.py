@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from mjlab.envs import ManagerBasedRlEnv
+from mjlab.envs import mdp as envs_mdp
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.scripts import play as play_mod
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
@@ -18,6 +19,8 @@ from mjlab.viewer import ViewerConfig
 from tensordict import TensorDict
 
 import cref_mjlab.tasks  # noqa: F401
+from cref_mjlab.mdp.commands import CReFTerrainVelocityCommandCfg, CReFVelocityCommandCfg
+from cref_mjlab.mdp.events import reset_root_state_tile_axis
 from cref_mjlab.rl import CReFActorModel, CReFOnPolicyRunner
 from cref_mjlab.rl.eval_utils import make_eval_env_and_actor
 
@@ -58,7 +61,17 @@ def test_play_env_and_viewer_cfg_defaults() -> None:
       assert event_keys.index("randomize_terrain") < event_keys.index("reset_base")
 
     cmd_cfg = train_cfg.commands["twist"]
-    assert cmd_cfg.ranges.lin_vel_x == (0.0, 1.0)
+    if task_id == "CReF-G1-Flat":
+      # Flat diagnostic keeps the omni-heading 0-1 m/s command and uniform spawn.
+      assert type(cmd_cfg) is CReFVelocityCommandCfg
+      assert cmd_cfg.ranges.lin_vel_x == (0.0, 1.0)
+      assert train_cfg.events["reset_base"].func is envs_mdp.reset_root_state_uniform
+    else:
+      assert isinstance(cmd_cfg, CReFTerrainVelocityCommandCfg)
+      assert cmd_cfg.ranges.lin_vel_x == (0.4, 1.0)
+      assert cmd_cfg.rel_standing_envs == pytest.approx(0.1)
+      assert train_cfg.events["reset_base"].func is reset_root_state_tile_axis
+      assert play_cfg.events["reset_base"].func is reset_root_state_tile_axis
     assert cmd_cfg.ranges.lin_vel_y == (0.0, 0.0)
 
 

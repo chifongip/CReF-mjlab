@@ -7,7 +7,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import torch
 from mjlab.tasks.velocity.mdp import UniformVelocityCommand, UniformVelocityCommandCfg
+from mjlab.utils.lab_api.math import quat_apply, wrap_to_pi
 
 if TYPE_CHECKING:
   import viser
@@ -99,6 +101,101 @@ class CReFVelocityCommandCfg(UniformVelocityCommandCfg):
 
   def build(self, env: ManagerBasedRlEnv) -> CReFVelocityCommand:
     return CReFVelocityCommand(self, env)
+
+
+def snap_heading_to_tile_axis(heading: torch.Tensor) -> torch.Tensor:
+  """Snap world headings to the nearest square-tile axis in {0, pi/2, pi, -pi/2}."""
+  quarter = 0.5 * math.pi
+  return wrap_to_pi(torch.round(heading / quarter) * quarter)
+
+
+class CReFTerrainVelocityCommand(CReFVelocityCommand):
+  """Forward velocity command with an episode-fixed, tile-axis-aligned heading target.
+
+  CReF training tiles are concentric square rings, so a free heading target makes the
+  robot cross gaps/stairs/platforms obliquely (a ``w`` gap becomes ``w / cos(theta)``,
+  up to ``1.41 w`` at ring corners) and reach the first obstacle mid-turn. This term
+  instead:
+
+  - at episode reset, reads the spawn yaw from ``qpos`` (set by the reset event),
+    snaps it to the nearest tile axis, and uses the exact spawn yaw as the initial
+    heading target (no initial turning arc);
+  - at mid-episode resamples, keeps the episode tile axis and re-samples only a
+    small heading jitter in ``[-heading_jitter_rad, +heading_jitter_rad]`` together
+    with the forward speed.
+  """
+
+  cfg: CReFTerrainVelocityCommandCfg
+
+  def __init__(self, cfg: CReFTerrainVelocityCommandCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(cfg, env)
+    self.episode_axis = torch.zeros(self.num_envs, device=self.device)
+    self._spawn_heading = torch.zeros(self.num_envs, device=self.device)
+    self._use_spawn_heading = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+
+  def _spawn_heading_from_qpos(self, env_ids: torch.Tensor) -> torch.Tensor:
+    # Derived kinematics are stale right after reset events; read orientation from qpos.
+    quat_w = self._env.sim.data.qpos[env_ids][:, self.robot.indexing.free_joint_q_adr[3:7]]
+    forward_w = quat_apply(quat_w, self.robot.data.forward_vec_b[env_ids])
+    return torch.atan2(forward_w[:, 1], forward_w[:, 0])
+
+  def reset(self, env_ids: torch.Tensor | slice | None) -> dict[str, float]:
+    if isinstance(env_ids, torch.Tensor) and len(env_ids) > 0 and self.cfg.heading_command:
+      heading = self._spawn_heading_from_qpos(env_ids)
+      self._spawn_heading[env_ids] = heading
+      self.episode_axis[env_ids] = snap_heading_to_tile_axis(heading)
+      self._use_spawn_heading[env_ids] = True
+    return super().reset(env_ids)
+
+  def _resample_command(self, env_ids: torch.Tensor) -> None:
+    super()._resample_command(env_ids)
+    if not self.cfg.heading_command or len(env_ids) == 0:
+      return
+    jitter = torch.empty(len(env_ids), device=self.device).uniform_(
+      -self.cfg.heading_jitter_rad, self.cfg.heading_jitter_rad
+    )
+    target = self.episode_axis[env_ids] + jitter
+    use_spawn = self._use_spawn_heading[env_ids]
+    target = torch.where(use_spawn, self._spawn_heading[env_ids], target)
+    self.heading_target[env_ids] = wrap_to_pi(target)
+    self._use_spawn_heading[env_ids] = False
+
+
+@dataclass(kw_only=True)
+class CReFTerrainVelocityCommandCfg(CReFVelocityCommandCfg):
+  """Config for ``CReFTerrainVelocityCommand`` (tile-axis-aligned heading target)."""
+
+  heading_jitter_rad: float = math.radians(15.0)
+  """Max heading offset from the episode tile axis at mid-episode resamples."""
+
+  def build(self, env: ManagerBasedRlEnv) -> CReFTerrainVelocityCommand:
+    return CReFTerrainVelocityCommand(self, env)
+
+
+def make_cref_terrain_command_cfg() -> CReFTerrainVelocityCommandCfg:
+  """Create the obstacle-terrain command: v_x in [0.4, 1.0] m/s with tile-axis heading.
+
+  The 0.4 m/s speed floor on moving envs removes low-speed commands where short steps
+  track perfectly and stalling at an obstacle costs almost no tracking reward; 10% of
+  envs remain zero-velocity standing envs.
+  """
+  return CReFTerrainVelocityCommandCfg(
+    entity_name="robot",
+    resampling_time_range=(4.0, 8.0),
+    rel_standing_envs=0.1,
+    rel_heading_envs=1.0,
+    rel_forward_envs=0.0,
+    heading_command=True,
+    heading_control_stiffness=0.5,
+    heading_jitter_rad=math.radians(15.0),
+    debug_vis=True,
+    ranges=UniformVelocityCommandCfg.Ranges(
+      lin_vel_x=(0.4, 1.0),
+      lin_vel_y=(0.0, 0.0),
+      ang_vel_z=(-0.5, 0.5),
+      heading=(-math.pi, math.pi),
+    ),
+  )
 
 
 def make_cref_command_cfg() -> CReFVelocityCommandCfg:

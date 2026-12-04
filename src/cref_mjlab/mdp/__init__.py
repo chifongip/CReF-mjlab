@@ -1,6 +1,7 @@
 """MDP actions, observations, rewards, foothold placement, terminations, and events."""
 
 from cref_mjlab.mdp.actions import G1LowerBodyPdAction, G1LowerBodyPdActionCfg
+from cref_mjlab.mdp.events import reset_root_state_tile_axis
 from cref_mjlab.mdp.foothold import FootholdPlacementReward, extract_foothold_candidates
 from cref_mjlab.mdp.observations import lower_body_joint_pos_rel, lower_body_joint_vel
 from cref_mjlab.mdp.rewards import (
@@ -56,6 +57,7 @@ __all__ = [
   "lower_body_joint_pos_rel",
   "lower_body_joint_vel",
   "orientation_exp",
+  "reset_root_state_tile_axis",
   "stumble_penalty",
   "torso_ang_vel_xy_l2",
   "torso_orientation_exp",

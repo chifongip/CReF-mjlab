@@ -210,19 +210,23 @@ class FeetContactReward(ManagerTermBase):
 
 
 class FeetSwingClearanceReward(ManagerTermBase):
-  """Dense single-support swing foot clearance reward relative to the stance foot.
+  """Dense single-support swing clearance above the local terrain ahead of the foot.
 
-  Rewards lifting the swinging foot toward ``target_height_m`` above the grounded
-  stance foot during single-foot support on moving commands (``||u_cmd|| >= u_s``)
-  within ``max_air_time_s``:
+  Rewards lifting the swinging foot sole toward ``target_height_m`` above the highest
+  terrain point in its own footprint plus a short look-ahead (``foot_pointcloud`` rays
+  with foot-frame ``x in [window_x_min, window_x_max]``), on moving commands
+  (``||u_cmd|| >= u_s``) during single support, while the swing foot is making
+  progress (forward speed along the base heading or upward speed ``>= min_progress_speed``):
 
-      I_moving * I_single * I(T_air <= max_air_time_s)
-        * clamp(z_swing - z_stance, 0, h_target) / h_target
+      I_moving * I_single * I(max(v_fwd, v_up) >= v_min)
+        * clamp(z_sole - max_k z_terrain_k, 0, h_target) / h_target
 
-  Applies the same 2-step OR ``contact_filt`` as ``FeetContactReward`` and
-  ``FeetAirTimeReward`` so 1-step contact chatter cannot farm clearance reward,
-  and returns 0 during standing, double-support, two-foot flight, or prolonged
-  one-leg hovering past ``max_air_time_s``.
+  Measuring against the terrain ahead (instead of the stance foot) makes the target
+  mean "above the next stair edge / platform lip" on obstacles and reduces to plain
+  foot height on flat ground. Ray misses (no terrain within range, e.g. gap pits) are
+  treated as infinitely deep. The progress guard replaces the former air-time cap:
+  a hovering ("flamingo") leg earns nothing, while long gap or platform swings are
+  still rewarded. Uses the same 2-step OR ``contact_filt`` as ``FeetContactReward``.
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
@@ -230,29 +234,46 @@ class FeetSwingClearanceReward(ManagerTermBase):
     params = cfg.params
     self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
     self.command_name: str = str(params.get("command_name", "twist"))
+    self.ray_sensor_name: str = str(params.get("ray_sensor_name", "foot_pointcloud"))
     self.u_s: float = float(params.get("u_s", 0.1))
     self.target_height_m: float = float(params.get("target_height_m", 0.10))
-    self.max_air_time_s: float = float(params.get("max_air_time_s", 0.5))
+    self.window_x_min: float = float(params.get("window_x_min", -0.08))
+    self.window_x_max: float = float(params.get("window_x_max", 0.20))
+    self.min_progress_speed: float = float(params.get("min_progress_speed", 0.2))
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
     if self.target_height_m <= 0.0:
       raise ValueError("target_height_m must be strictly positive.")
+    if self.window_x_max < self.window_x_min:
+      raise ValueError("window_x_max must be >= window_x_min.")
     self.robot: Entity = env.scene["robot"]
-    ids, _ = self.robot.find_bodies(
+    body_ids, _ = self.robot.find_bodies(
       ("left_ankle_roll_link", "right_ankle_roll_link"), preserve_order=True
     )
-    self.body_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
+    self.body_ids = torch.tensor(body_ids, dtype=torch.long, device=self.device)
+    site_ids, _ = self.robot.find_sites(
+      ("left_foot_center", "right_foot_center"), preserve_order=True
+    )
+    self.site_ids = torch.tensor(site_ids, dtype=torch.long, device=self.device)
+
+    ray_sensor: RayCastSensor = env.scene[self.ray_sensor_name]
+    offsets = ray_sensor._local_offsets  # [N, 3] foot-yaw-frame ray offsets
+    local_x = offsets[:, 0].to(self.device)
+    self.window_mask = (local_x >= self.window_x_min - 1e-4) & (
+      local_x <= self.window_x_max + 1e-4
+    )
+    if not bool(self.window_mask.any()):
+      raise ValueError(
+        f"No '{self.ray_sensor_name}' rays fall in x in [{self.window_x_min}, {self.window_x_max}]."
+      )
+    self.n_rays: int = int(ray_sensor.num_rays_per_frame)
     self._prev_raw_contact = torch.zeros(
       self.num_envs, 2, dtype=torch.bool, device=self.device
-    )
-    self._air_time = torch.zeros(
-      self.num_envs, 2, dtype=torch.float32, device=self.device
     )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
     self._prev_raw_contact[env_ids] = False
-    self._air_time[env_ids] = 0.0
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
@@ -262,27 +283,33 @@ class FeetSwingClearanceReward(ManagerTermBase):
     raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
     in_contact = raw_contact | self._prev_raw_contact
     self._prev_raw_contact.copy_(raw_contact)
-
-    self._air_time = torch.where(
-      in_contact,
-      torch.zeros_like(self._air_time),
-      self._air_time + env.step_dt,
-    )
     single_contact = in_contact.sum(dim=-1) == 1
-    swing_air_time = (self._air_time * (~in_contact).float()).sum(dim=-1)
-    within_duration = swing_air_time <= (self.max_air_time_s + 1e-6)
-    feet_z = self.robot.data.body_link_pos_w[:, self.body_ids, 2]  # [B, 2]
-    z_stance = (feet_z * in_contact.float()).sum(dim=-1)
-    z_swing = (feet_z * (~in_contact).float()).sum(dim=-1)
-    clearance = (
-      torch.clamp(z_swing - z_stance, min=0.0, max=self.target_height_m)
-      / self.target_height_m
-    )
+    swing = (~in_contact).float()  # [B, 2]
+
+    # Highest terrain point under / just ahead of each foot (misses -> -inf, i.e. pit).
+    ray_data = env.scene[self.ray_sensor_name].data
+    hits_z = ray_data.hit_pos_w[..., 2].view(self.num_envs, 2, self.n_rays)
+    dists = ray_data.distances.view(self.num_envs, 2, self.n_rays)
+    valid = (dists >= 0.0) & self.window_mask
+    terrain_z = torch.where(valid, hits_z, torch.full_like(hits_z, -torch.inf)).amax(dim=-1)
+    sole_z = self.robot.data.site_pos_w[:, self.site_ids, 2]  # [B, 2]
+    clearance_m = torch.clamp(sole_z - terrain_z, min=0.0, max=self.target_height_m)
+    clearance = (clearance_m * swing).sum(dim=-1) / self.target_height_m
+
+    # Progress guard: swing foot moving forward (along base heading) or upward.
+    qw, qx, qy, qz = self.robot.data.root_link_quat_w.unbind(dim=-1)
+    fwd_xy = torch.stack([1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz)], dim=-1)
+    fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    foot_vel = self.robot.data.body_link_lin_vel_w[:, self.body_ids]  # [B, 2, 3]
+    v_fwd = (foot_vel[..., :2] * fwd_xy.unsqueeze(1)).sum(dim=-1)
+    v_up = foot_vel[..., 2]
+    progress = (torch.maximum(v_fwd, v_up) * swing).sum(dim=-1)
+    progressing = progress >= self.min_progress_speed
 
     cmd = env.command_manager.get_command(self.command_name)
     assert cmd is not None
     is_moving = (torch.norm(cmd, dim=-1) >= self.u_s).float()
-    return is_moving * (single_contact & within_duration).float() * clearance
+    return is_moving * (single_contact & progressing).float() * clearance
 
 
 def feet_y_distance_exp(
