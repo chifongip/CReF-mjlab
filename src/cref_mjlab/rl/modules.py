@@ -10,7 +10,14 @@ import torch.nn.functional as F
 class DepthTokenizer(nn.Module):
   """Lightweight CNN depth tokenizer T_theta(D_t) -> Z_t in R^{N x d} (Eq. 6)."""
 
-  def __init__(self, in_channels: int = 1, token_dim: int = 64, height: int = 48, width: int = 64):
+  def __init__(
+    self,
+    in_channels: int = 1,
+    token_dim: int = 128,
+    height: int = 48,
+    width: int = 64,
+    use_pos_embed: bool = True,
+  ):
     super().__init__()
     self.conv = nn.Sequential(
       nn.Conv2d(in_channels, 32, kernel_size=5, stride=2, padding=2),
@@ -26,14 +33,22 @@ class DepthTokenizer(nn.Module):
       self.grid_h, self.grid_w = feat.shape[2], feat.shape[3]
     self.num_tokens = self.grid_h * self.grid_w
     self.token_dim = token_dim
-    self.pos_embed = nn.Parameter(torch.zeros(1, self.num_tokens, token_dim))
-    nn.init.trunc_normal_(self.pos_embed, std=0.02)
+    self.use_pos_embed = use_pos_embed
+    if use_pos_embed:
+      self.pos_embed: nn.Parameter | None = nn.Parameter(
+        torch.zeros(1, self.num_tokens, token_dim)
+      )
+      nn.init.trunc_normal_(self.pos_embed, std=0.02)
+    else:
+      self.register_parameter("pos_embed", None)
 
   def forward(self, depth: torch.Tensor) -> torch.Tensor:
     """Encode depth [B, 1, H, W] into local tokens [B, N, d]."""
     feat = self.conv(depth)  # [B, d, Gh, Gw]
     tokens = feat.flatten(2).transpose(1, 2)  # [B, N, d]
-    return tokens + self.pos_embed
+    if self.pos_embed is not None:
+      return tokens + self.pos_embed
+    return tokens
 
 
 class DepthCompressor(nn.Module):
@@ -95,7 +110,7 @@ class VelocityEstimator(nn.Module):
 class ProprioTokenizer(nn.Module):
   """Proprioceptive tokenizer P_phi([o_t^p; v_hat_t]) -> e_t^p in R^d (Eq. 8)."""
 
-  def __init__(self, proprio_dim: int, hidden_dim: int = 128, token_dim: int = 64):
+  def __init__(self, proprio_dim: int, hidden_dim: int = 128, token_dim: int = 128):
     super().__init__()
     self.net = nn.Sequential(
       nn.Linear(proprio_dim + 3, hidden_dim),
@@ -110,7 +125,7 @@ class ProprioTokenizer(nn.Module):
 class CrossModalAttention(nn.Module):
   """Proprioception-queried cross-modal multi-head attention (Eq. 8-11)."""
 
-  def __init__(self, token_dim: int = 64, num_heads: int = 4):
+  def __init__(self, token_dim: int = 128, num_heads: int = 4):
     super().__init__()
     self.ln_depth = nn.LayerNorm(token_dim)
     self.ln_proprio = nn.LayerNorm(token_dim)
@@ -152,7 +167,7 @@ class CrossModalAttention(nn.Module):
 class GatedResidualFusion(nn.Module):
   """Gated Residual Fusion (GRF) block (Eq. 12-14)."""
 
-  def __init__(self, dim: int = 128):
+  def __init__(self, dim: int = 256):
     super().__init__()
     self.ln = nn.LayerNorm(dim)
     self.fc1 = nn.Linear(dim, dim)
@@ -168,7 +183,7 @@ class GatedResidualFusion(nn.Module):
 class ResidualMLPBlock(nn.Module):
   """Matched-depth/width residual MLP block for 'w/o GRF' ablation (Section III.A)."""
 
-  def __init__(self, dim: int = 128):
+  def __init__(self, dim: int = 256):
     super().__init__()
     self.ln = nn.LayerNorm(dim)
     self.fc1 = nn.Linear(dim, dim)
@@ -184,7 +199,7 @@ class RecurrentFusion(nn.Module):
 
   def __init__(
     self,
-    feature_dim: int = 128,
+    feature_dim: int = 256,
     gru_hidden_dim: int = 256,
     use_highway_gate: bool = True,
   ):

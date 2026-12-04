@@ -14,7 +14,7 @@ class CReFActorCfg(RslRlModelCfg):
   """Configuration for CReFActorModel (policy + auxiliary velocity estimator)."""
 
   class_name: str = "cref_mjlab.rl.actor:CReFActorModel"
-  hidden_dims: Tuple[int, ...] = (256, 128)
+  hidden_dims: Tuple[int, ...] = (512, 256, 128)
   activation: str = "elu"
   obs_normalization: bool = True
   distribution_cfg: dict | None = field(
@@ -26,8 +26,9 @@ class CReFActorCfg(RslRlModelCfg):
   )
   proprio_obs_key: str = "proprio"
   depth_obs_key: str = "depth"
-  token_dim: int = 64
+  token_dim: int = 128
   num_heads: int = 4
+  use_pos_embed: bool = True
   depth_compressor_dim: int = 32
   est_hidden_dim: int = 128
   proprio_hidden_dim: int = 128

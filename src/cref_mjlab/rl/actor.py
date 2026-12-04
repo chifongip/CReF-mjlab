@@ -80,14 +80,15 @@ class CReFActorModel(MLPModel):
     obs_groups: dict[str, list[str]],
     obs_set: str,
     output_dim: int,
-    hidden_dims: tuple[int, ...] | list[int] = (256, 128),
+    hidden_dims: tuple[int, ...] | list[int] = (512, 256, 128),
     activation: str = "elu",
     obs_normalization: bool = False,
     distribution_cfg: dict | None = None,
     proprio_obs_key: str = "proprio",
     depth_obs_key: str = "depth",
-    token_dim: int = 64,
+    token_dim: int = 128,
     num_heads: int = 4,
+    use_pos_embed: bool = True,
     depth_compressor_dim: int = 32,
     est_hidden_dim: int = 128,
     proprio_hidden_dim: int = 128,
@@ -99,6 +100,7 @@ class CReFActorModel(MLPModel):
     self.depth_obs_key = depth_obs_key
     self.token_dim = token_dim
     self.latent_dim = 2 * token_dim
+    self.use_pos_embed = use_pos_embed
     self.est_hidden_dim = est_hidden_dim
     self.gru_hidden_dim = gru_hidden_dim
     self.detach_estimator = detach_estimator
@@ -126,7 +128,11 @@ class CReFActorModel(MLPModel):
 
     # Visual & estimator branches.
     self.depth_tokenizer = DepthTokenizer(
-      in_channels=c_in, token_dim=token_dim, height=h_in, width=w_in
+      in_channels=c_in,
+      token_dim=token_dim,
+      height=h_in,
+      width=w_in,
+      use_pos_embed=use_pos_embed,
     )
     self.depth_compressor = DepthCompressor(
       in_channels=c_in, out_dim=depth_compressor_dim

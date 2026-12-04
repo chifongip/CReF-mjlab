@@ -30,6 +30,7 @@ def _make_actor(
   ablation: str = "full",
   detach_estimator: bool = True,
   obs_normalization: bool = False,
+  use_pos_embed: bool = True,
 ) -> CReFActorModel:
   obs = _make_dummy_obs(4)
   obs_groups = {"actor": ["proprio", "depth"], "critic": ["critic"]}
@@ -39,6 +40,7 @@ def _make_actor(
     obs_set="actor",
     output_dim=15,
     obs_normalization=obs_normalization,
+    use_pos_embed=use_pos_embed,
     detach_estimator=detach_estimator,
     ablation=ablation,  # type: ignore[arg-type]
     distribution_cfg={
@@ -65,7 +67,11 @@ def test_all_ablation_modes_forward_and_reset(ablation: str) -> None:
   act = actor(obs, stochastic_output=False)
   assert act.shape == (6, 15)
   assert actor.last_vel_pred is not None and actor.last_vel_pred.shape == (6, 3)
-  assert actor.last_highway_gate is not None and actor.last_highway_gate.shape == (6, 128)
+  assert actor.latent_dim == 256
+  assert actor.last_highway_gate is not None and actor.last_highway_gate.shape == (
+    6,
+    actor.latent_dim,
+  )
   if ablation == "no_highway_gate":
     assert torch.allclose(actor.last_highway_gate, torch.ones_like(actor.last_highway_gate))
 
@@ -327,6 +333,7 @@ def test_rollout_depth_cache_parity_and_invalidation(ablation: str) -> None:
 
   # Invalidate after mutating weights and confirm cache reflects updated weights.
   with torch.no_grad():
+    assert actor.depth_tokenizer.pos_embed is not None
     actor.depth_tokenizer.pos_embed.add_(0.25)
   actor.invalidate_rollout_cache()
   with torch.inference_mode():
@@ -370,3 +377,14 @@ def test_bf16_mixed_precision_fp32_head_and_finiteness() -> None:
   for p in actor.parameters():
     if p.grad is not None:
       assert torch.isfinite(p.grad).all()
+
+
+def test_depth_tokenizer_pos_embed_toggle() -> None:
+  actor_with = _make_actor("full", use_pos_embed=True)
+  assert actor_with.depth_tokenizer.pos_embed is not None
+  assert actor_with.depth_tokenizer.pos_embed.shape == (1, 48, 128)
+
+  actor_without = _make_actor("full", use_pos_embed=False)
+  assert actor_without.depth_tokenizer.pos_embed is None
+  act = actor_without(_make_dummy_obs(3), stochastic_output=False)
+  assert act.shape == (3, 15)

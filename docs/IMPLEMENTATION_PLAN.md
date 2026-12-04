@@ -48,14 +48,14 @@ Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoi
    - Hold the **14 upper-body arm DoFs** (`upper_body_joint_names`) at their nominal standing pose $q_0^{\text{upper}}$ via physics-rate PD using `g1_model.json`'s `kp`, `kd`, and `effort_limits_nm`.
    - `delay_range` is disabled by default (`randomize_delay=False`), consistent with the paper.
 2. **Neural Network Dimensions** (baseline matching Eq. 6–16 & Fig. 2):
-   - **Depth Tokenizer $\mathcal{T}_\theta$**: 3-layer strided CNN on `(1, 48, 64)`: `Conv2d(1, 32, k=5, s=2, p=2) → ELU → Conv2d(32, 64, k=3, s=2, p=1) → ELU → Conv2d(64, 64, k=3, s=2, p=1) → ELU` + learned 2D positional embedding $\implies$ feature map $6 \times 8 \implies$ **$N = 48$ tokens, $d = 64$**.
+   - **Depth Tokenizer $\mathcal{T}_\theta$**: 3-layer strided CNN on `(1, 48, 64)`: `Conv2d(1, 32, k=5, s=2, p=2) → ELU → Conv2d(32, 64, k=3, s=2, p=1) → ELU → Conv2d(64, 128, k=3, s=2, p=1) → ELU` + optional learned 2D positional embedding (`use_pos_embed=True`) $\implies$ feature map $6 \times 8 \implies$ **$N = 48$ tokens, $d = 128$**.
    - **Depth Compressor $\mathcal{C}_\psi$**: 3-layer strided CNN `1→16→32→64` (ELU) + `AdaptiveAvgPool2d((2, 2))` + `Linear(256, 32)` $\implies$ **32-d depth feature**.
    - **Auxiliary Velocity Estimator**: 1-layer `LSTM(54 + 32 = 86, 128)` $\to$ `Linear(128, 3)` $\to \hat{v}_t \in \mathbb{R}^3$. Detached (`v_hat.detach()`) before entering $\mathcal{P}_\phi$ (consistent with Fig. 2's separate Estimator box and Policy Gradient arrow), supervised with $\ell_2$ MSE loss weight $\lambda_{\text{vel}} = 1.0$.
-   - **Proprioceptive Tokenizer $\mathcal{P}_\phi$**: MLP `54 + 3 = 57 → 128 → 64` (ELU) $\to e_t^p \in \mathbb{R}^{64}$.
-   - **Cross-Modal Attention**: `MHA(embed_dim=64, num_heads=4)` $\to \bar{e}_t^d \in \mathbb{R}^{64}$, concatenated to $x_t \in \mathbb{R}^{128}$.
-   - **GRF**: `LayerNorm(128) → Linear(128, 128) → ELU → Linear(128, 256)` split into $c_t, g_t \in \mathbb{R}^{128}$; `w/o GRF` uses a matched-depth/width residual MLP (`LayerNorm(128) → Linear(128, 128) → ELU → Linear(128, 128)` + residual).
-   - **Recurrent Fusion**: 1-layer `GRU(128, 256)` $\to W_h \in \mathbb{R}^{128 \times 256} \to z_t^{\text{rec}} \in \mathbb{R}^{128}$; Highway Gate `Linear(256, 128) + Sigmoid` $\to \beta_t \in (0, 1)^{128}$.
-   - **Policy Head**: MLP `128 → 256 → 128 → 15` (ELU) + learnable diagonal `GaussianDistribution(init_std=1.0)`.
+   - **Proprioceptive Tokenizer $\mathcal{P}_\phi$**: MLP `54 + 3 = 57 → 128 → 128` (ELU) $\to e_t^p \in \mathbb{R}^{128}$.
+   - **Cross-Modal Attention**: `MHA(embed_dim=128, num_heads=4, bias=False)` $\to \bar{e}_t^d \in \mathbb{R}^{128}$, concatenated to $x_t \in \mathbb{R}^{256}$.
+   - **GRF**: `LayerNorm(256) → Linear(256, 256) → ELU → Linear(256, 512)` split into $c_t, g_t \in \mathbb{R}^{256}$; `w/o GRF` uses a matched-depth/width residual MLP (`LayerNorm(256) → Linear(256, 256) → ELU → Linear(256, 256)` + residual).
+   - **Recurrent Fusion**: 1-layer `GRU(256, 256)` $\to W_h \in \mathbb{R}^{256 \times 256} \to z_t^{\text{rec}} \in \mathbb{R}^{256}$; Highway Gate `Linear(512, 256) + Sigmoid` $\to \beta_t \in (0, 1)^{256}$.
+   - **Policy Head**: MLP `256 → 512 → 256 → 128 → 15` (ELU) + learnable diagonal `GaussianDistribution(init_std=1.0)`.
    - **Asymmetric Critic**: MLP `[512, 256, 128] → 1` (ELU) taking $s_t = [o_t^p, v_t, m_t]$ (`54 + 3 + 187 = 244`), where $m_t$ is a yaw-aligned `1.6 m × 1.0 m` (`0.1 m` spacing = `187` points) elevation grid via `RayCastSensor`.
    - **PPO Hyperparameters** (standard RSL-RL): `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `learning_rate = 1e-3` (adaptive, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.002`, `value_loss_coef = 1.0`, `max_grad_norm = 1.0`.
 3. **Reward, Foothold & Depth Scalar Thresholds** (baseline defaults):

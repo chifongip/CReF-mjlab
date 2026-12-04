@@ -217,15 +217,15 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 
 ### CReF Actor, Critic & `CReFPPO` (`src/cref_mjlab/rl/config.py`)
 - **Actor (`CReFActorModel`)**:
-  - Depth tokenizer $\mathcal{T}_\theta$: CNN `1→32 (k=5,s=2) → 64 (k=3,s=2) → 64 (k=3,s=2)` (ELU) + learned 2D pos embedding $\to 48 \times 64$ tokens (evaluated only on valid unpadded trajectory steps during PPO updates).
+  - Depth tokenizer $\mathcal{T}_\theta$: CNN `1→32 (k=5,s=2) → 64 (k=3,s=2) → 128 (k=3,s=2)` (ELU) + optional learned 2D pos embedding (`use_pos_embed=True`, `[1, 48, 128]`) $\to 48 \times 128$ tokens (evaluated only on valid unpadded trajectory steps during PPO updates).
   - Depth compressor $\mathcal{C}_\psi$: CNN `1→16→32→64` (ELU) + `AdaptiveAvgPool2d(2,2)` + `Linear(256, 32)`.
   - Velocity estimator: `LSTM(54+32=86, 128) → Linear(128, 3)`, detached before $\mathcal{P}_\phi$, supervised by `vel_estimator_loss_coef = 1.0`.
-  - Proprio tokenizer $\mathcal{P}_\phi$: MLP `57 → 128 → 64` (ELU).
-  - **Cross-Modal Attention**: Single-projection 4-head `nn.MultiheadAttention(embed_dim=64, num_heads=4, bias=False)` with `q = LN(e_p)` and `k = v = LN(z_d)` $\to x_t \in \mathbb{R}^{128}$ (matching Eq. 9–11 without duplicate Q/K/V linear layers).
+  - Proprio tokenizer $\mathcal{P}_\phi$: MLP `57 → 128 → 128` (ELU).
+  - **Cross-Modal Attention**: Single-projection 4-head `nn.MultiheadAttention(embed_dim=128, num_heads=4, bias=False)` (`head_dim=32`) with `q = LN(e_p)` and `k = v = LN(z_d)` $\to x_t \in \mathbb{R}^{256}$ (matching Eq. 9–11 without duplicate Q/K/V linear layers).
   - **Contact & Foothold Detection**: Uses `foot_vertical_contact_mask` (`|F_z^f| > threshold`) for MuJoCo `netforce` primary→secondary sign, and `ElevatedGridPatternCfg` vertical ray origins (`+1.2 m` on `foot_pointcloud`, `+1.0 m` on `terrain_scan`) so elevated treads/platforms are always struck from above.
   - **Evaluation Utilities (`cref_mjlab.rl.eval_utils`)**: Configures fixed forward commands in `env_cfg.commands["twist"]` prior to env construction, tracks pre-reset traversal displacement before `vec_env.step()` auto-resets, and exports evaluation helpers cleanly for standalone scripts in `scripts/`.
-  - GRF: `LayerNorm(128) → Linear(128, 128) → ELU → Linear(128, 256)` $\to c_t, g_t \in \mathbb{R}^{128}$.
-  - Recurrent Fusion: `GRU(128, 256) → Linear(256, 128)` + Highway Gate `Linear(256, 128) + Sigmoid`.
-  - Policy Head: MLP `[256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
+  - GRF: `LayerNorm(256) → Linear(256, 256) → ELU → Linear(256, 512)` $\to c_t, g_t \in \mathbb{R}^{256}$.
+  - Recurrent Fusion: `GRU(256, 256) → Linear(256, 256, bias=False)` + Highway Gate `Linear(512, 256) + Sigmoid`.
+  - Policy Head: MLP `[512, 256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
 - **Asymmetric Critic (`MLPModel`)**: `[512, 256, 128] → 1` (ELU) on `244`-d `critic` observation (`obs_normalization = True`; actor `proprio` also uses `obs_normalization = True`, while `depth` remains `raw / d_max - 0.5`).
 - **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, BF16 mixed precision (`use_mixed_precision = True` for the actor visual/multimodal/recurrent backbone, with `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses computed strictly in FP32; overridable via CLI), fused CUDA Adam, exact temporal depth/KV frame deduplication, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.002`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.
