@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import mujoco
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.envs.mdp import dr
@@ -38,6 +39,9 @@ from cref_mjlab.mdp import (
   ang_vel_xy_l2,
   ankle_pos_l2,
   base_height_exp,
+  cached_base_ang_vel,
+  cached_base_lin_vel,
+  cached_projected_gravity,
   dof_pos_limits,
   dof_vel_limits,
   fcqr_foothold_penalty,
@@ -65,9 +69,24 @@ from cref_mjlab.robots.g1 import G1_MODEL, make_g1_cfg
 from cref_mjlab.sensors import (
   DepthObservationTerm,
   ElevatedGridPatternCfg,
+  LazyRayCastSensorCfg,
   make_front_depth_camera_cfg,
 )
 from cref_mjlab.terrains import make_cref_train_terrain_cfg
+
+
+def _configure_training_depth_clip_planes(spec: mujoco.MjSpec) -> None:
+  """Tighten RenderContext zfar to 3.05 m (matching d_max=3.0 m) for faster BVH ray early-out.
+
+  MuJoCo computes ``rc.zfar = spec.visual.map.zfar * spec.stat.extent``; the default
+  132 m terrain extent yields ``zfar ≈ 6601 m``, causing sky/horizon rays to traverse the
+  entire multi-tile BVH before being clipped to ``d_max = 3.0 m``. Offscreen video
+  rendering overrides ``stat.extent`` to ~10 m (~30.5 m far plane), and play mode omits
+  this hook so interactive Viser viewing keeps MuJoCo's default far clip.
+  """
+  spec.stat.extent = 1.0
+  spec.visual.map.znear = 0.05
+  spec.visual.map.zfar = 3.05
 
 
 def make_g1_cref_env_cfg(
@@ -101,7 +120,7 @@ def make_g1_cref_env_cfg(
       include_geom_groups=(0,),
       debug_vis=False,
     ),
-    RayCastSensorCfg(
+    LazyRayCastSensorCfg(
       name="foot_pointcloud",
       frame=(
         ObjRef(type="site", name="left_foot_center", entity="robot"),
@@ -139,12 +158,12 @@ def make_g1_cref_env_cfg(
   # MJLab applies noise prior to scaling.
   proprio_terms = {
     "base_ang_vel": ObservationTermCfg(
-      func=envs_mdp.base_ang_vel,
+      func=cached_base_ang_vel,
       noise=Unoise(n_min=-0.2, n_max=0.2),
       scale=0.25,
     ),
     "projected_gravity": ObservationTermCfg(
-      func=envs_mdp.projected_gravity,
+      func=cached_projected_gravity,
       noise=Unoise(n_min=-0.05, n_max=0.05),
     ),
     "command": ObservationTermCfg(
@@ -165,8 +184,8 @@ def make_g1_cref_env_cfg(
 
   # Noise-free critic observation terms (Eq. 3): [o_t^p, v_t, m_t] = 244-d.
   critic_terms = {
-    "base_ang_vel": ObservationTermCfg(func=envs_mdp.base_ang_vel, scale=0.25),
-    "projected_gravity": ObservationTermCfg(func=envs_mdp.projected_gravity),
+    "base_ang_vel": ObservationTermCfg(func=cached_base_ang_vel, scale=0.25),
+    "projected_gravity": ObservationTermCfg(func=cached_projected_gravity),
     "command": ObservationTermCfg(
       func=envs_mdp.generated_commands,
       params={"command_name": "twist"},
@@ -174,7 +193,7 @@ def make_g1_cref_env_cfg(
     "joint_pos": ObservationTermCfg(func=lower_body_joint_pos_rel),
     "joint_vel": ObservationTermCfg(func=lower_body_joint_vel, scale=0.05),
     "last_action": ObservationTermCfg(func=envs_mdp.last_action),
-    "base_lin_vel": ObservationTermCfg(func=envs_mdp.base_lin_vel),
+    "base_lin_vel": ObservationTermCfg(func=cached_base_lin_vel),
     "terrain_height_scan": ObservationTermCfg(
       func=envs_mdp.height_scan,
       params={"sensor_name": "terrain_scan"},
@@ -209,7 +228,7 @@ def make_g1_cref_env_cfg(
       enable_corruption=False,
     ),
     "priv_base_lin_vel": ObservationGroupCfg(
-      terms={"base_lin_vel": ObservationTermCfg(func=envs_mdp.base_lin_vel)},
+      terms={"base_lin_vel": ObservationTermCfg(func=cached_base_lin_vel)},
       concatenate_terms=True,
       enable_corruption=False,
     ),
@@ -435,6 +454,7 @@ def make_g1_cref_env_cfg(
       entities={"robot": make_g1_cfg()},
       terrain=terrain_cfg,
       sensors=sensors,
+      spec_fn=None if play else _configure_training_depth_clip_planes,
     ),
     observations=observations,
     actions={"lower_body_pos": G1LowerBodyPdActionCfg(entity_name="robot")},
@@ -445,10 +465,13 @@ def make_g1_cref_env_cfg(
     curriculum=curriculum,
     sim=SimulationCfg(
       nconmax=96,
+      njmax=320,
       nccdmax=4,
       contact_sensor_maxmatch=64,
       mujoco=MujocoCfg(
         timestep=float(G1_MODEL["physics_dt_s"]),
+        iterations=20,
+        ls_iterations=50,
         ccd_iterations=50,
       ),
     ),

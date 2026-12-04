@@ -12,6 +12,19 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor, RayCastSensor
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
+from cref_mjlab.mdp.kinematics_cache import (
+  get_body_lin_vel_w,
+  get_body_pos_w,
+  get_neg_z_vec,
+  get_projected_gravity_b,
+  get_root_ang_vel_b,
+  get_root_lin_vel_b,
+  get_root_pos_w,
+  get_root_quat_w,
+  get_single_body_ang_vel_w,
+  get_single_body_quat_w,
+  get_soft_joint_pos_limits,
+)
 from cref_mjlab.robots.g1 import (
   ALL_JOINT_NAMES,
   ANKLE_X_JOINT_NAMES,
@@ -89,7 +102,7 @@ def lin_vel_tracking_exp(
   cmd = env.command_manager.get_command(command_name)
   assert cmd is not None
   cmd_xy = cmd[:, :2]
-  vel_xy = asset.data.root_link_lin_vel_b[:, :2]
+  vel_xy = get_root_lin_vel_b(env, asset)[:, :2]
   err = cmd_xy - vel_xy
   is_low_speed = (torch.norm(cmd_xy, dim=-1) < v_s).float()
   l1_err = torch.norm(err, p=1, dim=-1)
@@ -108,7 +121,7 @@ def ang_vel_tracking_exp(
   asset: Entity = env.scene[asset_cfg.name]
   cmd = env.command_manager.get_command(command_name)
   assert cmd is not None
-  err = asset.data.root_link_ang_vel_b[:, 2] - cmd[:, 2]
+  err = get_root_ang_vel_b(env, asset)[:, 2] - cmd[:, 2]
   return torch.exp(-(err * err) / sigma_omega)
 
 
@@ -118,7 +131,7 @@ def orientation_exp(
 ) -> torch.Tensor:
   """Upright orientation reward: exp(-10 * ||r_xy^grav||_2) (Table I)."""
   asset: Entity = env.scene[asset_cfg.name]
-  r_xy = asset.data.projected_gravity_b[:, :2]
+  r_xy = get_projected_gravity_b(env, asset)[:, :2]
   return torch.exp(-10.0 * torch.norm(r_xy, dim=-1))
 
 
@@ -137,8 +150,8 @@ def torso_orientation_exp(
   asset: Entity = env.scene[torso_cfg.name]
   torso_ids = _resolve_entity_ids(asset, torso_cfg, "body", ("torso_link",))
   waist_yaw_ids = _resolve_entity_ids(asset, waist_yaw_cfg, "joint", ("waist_yaw_joint",))
-  torso_quat = asset.data.body_link_quat_w[:, torso_ids[0]]  # [B, 4] (w, x, y, z)
-  gravity_w = torso_quat.new_tensor((0.0, 0.0, -1.0)).expand(torso_quat.shape[0], 3)
+  torso_quat = get_single_body_quat_w(env, asset, torso_ids[0])  # [B, 4] (w, x, y, z)
+  gravity_w = get_neg_z_vec(torso_quat.device, torso_quat.dtype, torso_quat.shape[0])
   proj_grav_torso = quat_apply_inverse(torso_quat, gravity_w)
   q_waist_yaw = asset.data.joint_pos[:, waist_yaw_ids[0]]
   err = torch.sum(torch.square(proj_grav_torso[:, :2]), dim=-1) + torch.square(q_waist_yaw)
@@ -152,8 +165,8 @@ def torso_ang_vel_xy_l2(
   """Torso roll/pitch angular velocity squared penalty (from RPL-mjlab)."""
   asset: Entity = env.scene[torso_cfg.name]
   torso_ids = _resolve_entity_ids(asset, torso_cfg, "body", ("torso_link",))
-  torso_quat = asset.data.body_link_quat_w[:, torso_ids[0]]
-  torso_ang_vel_w = asset.data.body_link_ang_vel_w[:, torso_ids[0]]
+  torso_quat = get_single_body_quat_w(env, asset, torso_ids[0])
+  torso_ang_vel_w = get_single_body_ang_vel_w(env, asset, torso_ids[0])
   torso_ang_vel_b = quat_apply_inverse(torso_quat, torso_ang_vel_w)
   return torch.sum(torch.square(torso_ang_vel_b[:, :2]), dim=-1)
 
@@ -241,6 +254,7 @@ class FeetSwingClearanceReward(ManagerTermBase):
       ("left_ankle_roll_link", "right_ankle_roll_link"), preserve_order=True
     )
     self.body_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
+    self._body_ids_tuple: tuple[int, ...] = tuple(int(i) for i in ids)
     self._prev_raw_contact = torch.zeros(
       self.num_envs, 2, dtype=torch.bool, device=self.device
     )
@@ -271,7 +285,7 @@ class FeetSwingClearanceReward(ManagerTermBase):
     single_contact = in_contact.sum(dim=-1) == 1
     swing_air_time = (self._air_time * (~in_contact).float()).sum(dim=-1)
     within_duration = swing_air_time <= (self.max_air_time_s + 1e-6)
-    feet_z = self.robot.data.body_link_pos_w[:, self.body_ids, 2]  # [B, 2]
+    feet_z = get_body_pos_w(env, self.robot, self.body_ids, key_tuple=self._body_ids_tuple)[..., 2]  # [B, 2]
     z_stance = (feet_z * in_contact.float()).sum(dim=-1)
     z_swing = (feet_z * (~in_contact).float()).sum(dim=-1)
     clearance = (
@@ -295,10 +309,10 @@ def feet_y_distance_exp(
   body_ids = _resolve_entity_ids(
     asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
   )
-  feet_pos = asset.data.body_link_pos_w[:, body_ids]  # [B, 2, 3]
+  feet_pos = get_body_pos_w(env, asset, body_ids)  # [B, 2, 3]
   delta_w = feet_pos[:, 0] - feet_pos[:, 1]
   # Project onto robot lateral (+Y) axis in world XY plane from (w, x, y, z) quat.
-  qw, qx, qy, qz = asset.data.root_link_quat_w.unbind(dim=-1)
+  qw, qx, qy, qz = get_root_quat_w(env, asset).unbind(dim=-1)
   lat_x = 2.0 * (qx * qy - qw * qz)
   lat_y = 1.0 - 2.0 * (qx * qx + qz * qz)
   lateral_xy = torch.stack([lat_x, lat_y], dim=-1)
@@ -319,7 +333,7 @@ def base_height_exp(
   body_ids = _resolve_entity_ids(
     asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
   )
-  feet_z = asset.data.body_link_pos_w[:, body_ids, 2]  # [B, 2]
+  feet_z = get_body_pos_w(env, asset, body_ids)[..., 2]  # [B, 2]
   sensor: ContactSensor = env.scene[sensor_name]
   force = sensor.data.force
   assert force is not None
@@ -331,7 +345,7 @@ def base_height_exp(
     (supp_mask * feet_z).sum(dim=-1) / supp_count.clamp(min=1.0),
     fallback_z,
   )
-  rel_h = asset.data.root_link_pos_w[:, 2] - z_supp
+  rel_h = get_root_pos_w(env, asset)[:, 2] - z_supp
   return torch.exp(-10.0 * torch.abs(rel_h - target_height))
 
 
@@ -341,7 +355,7 @@ def lin_vel_z_l2(
 ) -> torch.Tensor:
   """Vertical linear velocity squared penalty (Table I)."""
   asset: Entity = env.scene[asset_cfg.name]
-  return torch.square(asset.data.root_link_lin_vel_b[:, 2])
+  return torch.square(get_root_lin_vel_b(env, asset)[:, 2])
 
 
 def ang_vel_xy_l2(
@@ -350,7 +364,7 @@ def ang_vel_xy_l2(
 ) -> torch.Tensor:
   """Roll/pitch angular velocity squared penalty (Table I)."""
   asset: Entity = env.scene[asset_cfg.name]
-  return torch.sum(torch.square(asset.data.root_link_ang_vel_b[:, :2]), dim=-1)
+  return torch.sum(torch.square(get_root_ang_vel_b(env, asset)[:, :2]), dim=-1)
 
 
 def action_smoothness_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -430,7 +444,7 @@ def foot_slip_penalty(
   body_ids = _resolve_entity_ids(
     asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
   )
-  vel_xyz = asset.data.body_link_lin_vel_w[:, body_ids, :3]  # [B, 2, 3]
+  vel_xyz = get_body_lin_vel_w(env, asset, body_ids)  # [B, 2, 3]
   speed = torch.norm(vel_xyz, dim=-1)
   sensor: ContactSensor = env.scene[sensor_name]
   force = sensor.data.force
@@ -453,6 +467,7 @@ class FootImpactAccReward(ManagerTermBase):
       ("left_ankle_roll_link", "right_ankle_roll_link"), preserve_order=True
     )
     self.body_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
+    self._body_ids_tuple: tuple[int, ...] = tuple(int(i) for i in ids)
     self._prev_vz = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._has_prev = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
@@ -464,7 +479,7 @@ class FootImpactAccReward(ManagerTermBase):
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
-    vz = self.robot.data.body_link_lin_vel_w[:, self.body_ids, 2]
+    vz = get_body_lin_vel_w(env, self.robot, self.body_ids, key_tuple=self._body_ids_tuple)[..., 2]
     acc_z = (vz - self._prev_vz) / env.step_dt
     acc_z = torch.where(self._has_prev.unsqueeze(-1), acc_z, torch.zeros_like(acc_z))
     self._prev_vz.copy_(vz)
@@ -498,6 +513,7 @@ class FootImpactVelReward(ManagerTermBase):
       ("left_ankle_roll_link", "right_ankle_roll_link"), preserve_order=True
     )
     self.body_ids = torch.tensor(ids, dtype=torch.long, device=self.device)
+    self._body_ids_tuple: tuple[int, ...] = tuple(int(i) for i in ids)
     self._prev_vz = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._has_prev = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -511,7 +527,7 @@ class FootImpactVelReward(ManagerTermBase):
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
-    vz = self.robot.data.body_link_lin_vel_w[:, self.body_ids, 2]
+    vz = get_body_lin_vel_w(env, self.robot, self.body_ids, key_tuple=self._body_ids_tuple)[..., 2]
     sensor: ContactSensor = env.scene[self.sensor_name]
     force = sensor.data.force
     assert force is not None
@@ -537,7 +553,7 @@ def dof_pos_limits(
   asset: Entity = env.scene[asset_cfg.name]
   jnt_ids = _resolve_entity_ids(asset, asset_cfg, "joint", LOWER_BODY_JOINT_NAMES)
   q = asset.data.joint_pos[:, jnt_ids]
-  limits = asset.data.soft_joint_pos_limits[:, jnt_ids]
+  limits = get_soft_joint_pos_limits(env, asset, jnt_ids)
   out_low = torch.clamp(limits[:, :, 0] - q, min=0.0)
   out_high = torch.clamp(q - limits[:, :, 1], min=0.0)
   return torch.sum(out_low + out_high, dim=-1)
@@ -622,6 +638,35 @@ def fcqr_foothold_penalty(
   in_contact = foot_vertical_contact_mask(force, force_threshold)  # [B, 2]
 
   ray_sensor: RayCastSensor = env.scene[ray_sensor_name]
+  if hasattr(ray_sensor, "raycast_subset"):
+    out = torch.zeros(env.num_envs, dtype=torch.float32, device=force.device)
+    if not bool(torch.any(in_contact)):
+      return out
+    c_env, c_foot = torch.where(in_contact)
+    local_offsets = getattr(ray_sensor, "_local_offsets", None)
+    ray_indices: torch.Tensor | None = None
+    if local_offsets is not None:
+      cache_attr = f"_cref_fcqr_ray_idx_{foot_radius:.6f}"
+      ray_indices = getattr(ray_sensor, cache_attr, None)
+      if ray_indices is None:
+        foot_ray_mask = torch.linalg.norm(local_offsets[:, :2], dim=-1) <= foot_radius
+        if bool(foot_ray_mask.any()):
+          ray_indices = torch.nonzero(foot_ray_mask, as_tuple=True)[0]
+          setattr(ray_sensor, cache_attr, ray_indices)
+    scene_ctx = getattr(env.scene, "sensor_context", None)
+    rc = scene_ctx.render_context if scene_ctx is not None else None
+    hit_pos_w, dists, frame_pos_w, _ = ray_sensor.raycast_subset(
+      c_env, c_foot, rc=rc, ray_indices=ray_indices
+    )
+    dz = torch.where(
+      dists >= 0.0,
+      torch.abs(hit_pos_w[..., 2] - frame_pos_w[:, 2:3]),
+      torch.full_like(dists, edge_height_diff * 2.0),
+    )
+    bad_ratio = (dz > edge_height_diff).float().mean(dim=-1)
+    out.index_add_(0, c_env, bad_ratio)
+    return out
+
   n_rays = ray_sensor.num_rays_per_frame
   hits_z = ray_sensor.data.hit_pos_w[:, :, 2].view(env.num_envs, 2, n_rays)
   dists = ray_sensor.data.distances.view(env.num_envs, 2, n_rays)

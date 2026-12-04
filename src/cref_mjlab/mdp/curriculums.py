@@ -2,17 +2,44 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 import torch
 from mjlab.entity import Entity
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.tasks.velocity.mdp import UniformVelocityCommand, terrain_levels_vel
 
+from cref_mjlab.mdp.kinematics_cache import get_root_pos_w
+
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
 
 _DEFAULT_ROBOT = SceneEntityCfg("robot")
+_TERRAIN_TYPE_STATS_CACHE: WeakKeyDictionary[
+  Any, tuple[int, int, torch.Tensor, list[int]]
+] = WeakKeyDictionary()
+
+
+def _get_terrain_type_stats(
+  terrain: Any, types: torch.Tensor, num_cols: int
+) -> tuple[torch.Tensor, list[int]]:
+  """Cache per-column env counts and active column indices to avoid per-reset syncs."""
+  ptr = types.data_ptr()
+  try:
+    cached = _TERRAIN_TYPE_STATS_CACHE.get(terrain)
+  except TypeError:
+    cached = None
+  if cached is not None and cached[0] == ptr and cached[1] == num_cols:
+    return cached[2], cached[3]
+  counts = torch.bincount(types, minlength=num_cols)
+  denom = counts.clamp(min=1).to(dtype=torch.float32)
+  active_cols = [i for i, c in enumerate(counts.tolist()) if c > 0]
+  try:
+    _TERRAIN_TYPE_STATS_CACHE[terrain] = (ptr, num_cols, denom, active_cols)
+  except TypeError:
+    pass
+  return denom, active_cols
 
 
 def cref_terrain_levels_vel(
@@ -42,7 +69,7 @@ def cref_terrain_levels_vel(
   assert isinstance(command_term, UniformVelocityCommand)
 
   distance = torch.norm(
-    asset.data.root_link_pos_w[env_ids, :2] - command_term.episode_start_pos_w[env_ids],
+    get_root_pos_w(env, asset)[env_ids, :2] - command_term.episode_start_pos_w[env_ids],
     dim=1,
   )
 
@@ -79,10 +106,12 @@ def cref_terrain_levels_vel(
   num_cols = terrain_origins.shape[1]
   if num_cols == len(sub_terrain_names):
     types = terrain.terrain_types
-    for i, name in enumerate(sub_terrain_names):
-      mask = types == i
-      if mask.any():
-        result[name] = torch.mean(levels[mask])
+    denom, active_cols = _get_terrain_type_stats(terrain, types, num_cols)
+    sums = torch.zeros(num_cols, dtype=levels.dtype, device=levels.device)
+    sums.scatter_add_(0, types, levels)
+    means = sums / denom
+    for i in active_cols:
+      result[sub_terrain_names[i]] = means[i]
 
   return result
 

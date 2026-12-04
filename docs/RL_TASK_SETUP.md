@@ -6,8 +6,8 @@ Primary configuration sources:
 - Environment & MDP config: `src/cref_mjlab/tasks/g1_cref_env_cfg.py`
 - Task registry: `src/cref_mjlab/tasks/__init__.py`
 - Robot & hardware constants: `src/cref_mjlab/robots/g1.py`, `src/cref_mjlab/assets/robots/g1/g1_model.json`
-- Depth & raycast sensors: `src/cref_mjlab/sensors/depth_buffer.py`, `src/cref_mjlab/sensors/raycast_patterns.py`
-- Rewards & foothold placement: `src/cref_mjlab/mdp/rewards.py`, `src/cref_mjlab/mdp/foothold.py`
+- Depth & raycast sensors: `src/cref_mjlab/sensors/depth_buffer.py`, `src/cref_mjlab/sensors/raycast_patterns.py`, `src/cref_mjlab/sensors/lazy_raycast.py`, `src/cref_mjlab/sensors/selective_sense.py`
+- Rewards, kinematics cache & foothold placement: `src/cref_mjlab/mdp/rewards.py`, `src/cref_mjlab/mdp/kinematics_cache.py`, `src/cref_mjlab/mdp/foothold.py`
 - Commands, terminations, curriculums: `src/cref_mjlab/mdp/commands.py`, `src/cref_mjlab/mdp/terminations.py`, `src/cref_mjlab/mdp/curriculums.py`
 - Terrains: `src/cref_mjlab/terrains/config.py`, `stairs.py`, `gap.py`, `platform.py`
 - Policy, critic, PPO & eval utils: `src/cref_mjlab/rl/config.py`, `modules.py`, `actor.py`, `ppo.py`, `eval_utils.py`
@@ -37,9 +37,12 @@ Primary configuration sources:
 | Default `num_envs` | `4096` | Training default (overridable via `--env.scene.num-envs`) |
 | `env_spacing` | `2.5 m` | Used for plane terrains; generator uses grid origins |
 | `nconmax` | `96` | MuJoCo-Warp max contacts per world (33-primitive capsule collision model including 7 capsules/foot) |
+| `njmax` | `320` | MuJoCo-Warp max constraints per world (prevents `nefc` overflow across both training and eval terrains) |
 | `nccdmax` | `4` | MuJoCo-Warp max convex collision contacts per world |
 | `contact_sensor_maxmatch` | `64` | MuJoCo-Warp contact match buffer |
+| `iterations` / `ls_iterations` | `20` / `50` | MuJoCo Newton solver cap (`20`) and linesearch cap (`50`, zero overflow warnings with CUDA graph conditional early-exit) |
 | `ccd_iterations` | `50` | MuJoCo convex collision iterations |
+| Training depth clip (`spec_fn`) | `znear = 0.05 m`, `zfar = 3.05 m` | Applied when `play=False` (`stat.extent = 1.0`) so `RenderContext.zfar = 3.05 m` matches `d_max = 3.0 m` for faster BVH ray early-out; omitted in `play=True` |
 | `scale_rewards_by_dt` | `True` | Standard MJLab reward integration (`r * step_dt`) |
 
 ---
@@ -77,7 +80,7 @@ Primary configuration sources:
 | :--- | :--- | :--- | :--- |
 | `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.664463, 0.241845, -0.241845, -0.664463)` (`50°` downward pitch, Sec. III.A) | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0, 3)` (terrain group `0` + calibrated analytic robot capsule/sphere self-occlusion in group `3`, matching Section II.D) |
 | `terrain_scan` | `RayCastSensorCfg` | `robot/pelvis`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.6, 1.0), resolution=0.1, offset=(0.2, 0.0), z_offset=1.0)` (`17 × 11 = 187` rays), `max_distance=6.0`, terrain only (`group 0`) |
-| `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.04, 0, -0.035)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`) |
+| `foot_pointcloud` | `LazyRayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.04, 0, -0.035)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`); excluded from every-step `sim.sense()` and evaluated on demand via `raycast_subset()` only for lifting-off feet (or contacting near-foot rays in `CReF-G1-FCQR`), with lazy full `.data` fallback |
 | `feet_ground_contact` | `ContactSensorCfg` | `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain` | `fields=("found", "force")`, `reduce="netforce"` (world frame, vertical ground load via `|F_z|`), `num_slots=1` |
 
 ---
@@ -89,7 +92,7 @@ Four observation groups are output as a `TensorDict`:
 | Group | Consumer | Shape | Corruption | Terms & Details |
 | :--- | :--- | :---: | :---: | :--- |
 | `proprio` | Actor & Estimator | `(54,)` | Enabled in train (`False` in play) | `base_ang_vel` (3, `U(-0.2, 0.2)`, `scale=0.25`), `projected_gravity` (3, `U(-0.05, 0.05)`), `command` (3), `lower_body_joint_pos_rel` (15, `U(-0.01, 0.01)`), `lower_body_joint_vel` (15, `U(-1.5, 1.5)`, `scale=0.05`), `last_action` (15); standardized via `obs_normalization=True` |
-| `depth` | Actor & Estimator | `(1, 48, 64)` | Disabled (no synthetic depth noise) | `DepthObservationTerm`: **20 Hz** sample-and-hold; misses (`<= 0.0`) remapped to `d_max = 3.0 m`, clamped to `[0.1, 3.0] m`, normalized `raw / 3.0 - 0.5` |
+| `depth` | Actor & Estimator | `(1, 48, 64)` | Disabled (no synthetic depth noise) | `DepthObservationTerm`: **20 Hz** globally phase-synchronized (`sync_phase=True`) sample-and-hold with immediate post-reset refresh and ping-pong double buffering; misses (`<= 0.0`) remapped to `d_max = 3.0 m`, clamped to `[0.1, 3.0] m`, normalized `raw / 3.0 - 0.5`; during `CReFOnPolicyRunner` training, `install_selective_depth_runtime` skips full-scene camera rendering on non-20Hz steps (rendering only freshly reset worlds via a specialized Warp kernel) and avoids redundant depth clones |
 | `critic` | Asymmetric Critic | `(244,)` | Disabled | Noise-free scaled `proprio` terms (54) + `base_lin_vel` (3, ground-truth body frame) + `terrain_height_scan` (187, `scale=1.0`); standardized via `obs_normalization=True` |
 | `priv_base_lin_vel` | Velocity Estimator Loss | `(3,)` | Disabled | Ground-truth unscaled body-frame `base_lin_vel` (m/s) supervising $\hat{v}_t$ via $\ell_2$ loss |
 
@@ -228,4 +231,4 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
   - Recurrent Fusion: `GRU(256, 256) → Linear(256, 256, bias=False)` + Highway Gate `Linear(512, 256) + Sigmoid`.
   - Policy Head: MLP `[512, 256, 128] → 15` (ELU) + scalar `GaussianDistribution(init_std=1.0)`.
 - **Asymmetric Critic (`MLPModel`)**: `[512, 256, 128] → 1` (ELU) on `244`-d `critic` observation (`obs_normalization = True`; actor `proprio` also uses `obs_normalization = True`, while `depth` remains `raw / d_max - 0.5`).
-- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, BF16 mixed precision (`use_mixed_precision = True` for the actor visual/multimodal/recurrent backbone, with `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses computed strictly in FP32; overridable via CLI), fused CUDA Adam, exact temporal depth/KV frame deduplication, `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.002`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.
+- **PPO (`CReFPPO`)**: `num_steps_per_env = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, FP16 + `GradScaler` mixed precision (`use_mixed_precision = True`, `mixed_precision_dtype = "float16"`, BF16 selectable via CLI) for the actor visual/multimodal/recurrent backbone while keeping `policy_mlp`, `critic`, `GaussianDistribution`, `KL`, `ratio`, and all losses strictly in FP32, fused CUDA Adam, once-per-rollout vectorized GPU trajectory pre-packing (padding `proprio` only, never depth/critic/vel), bucket-padded L2-cache-friendly CNN chunking (`depth_cnn_chunk_size = 512`, `micro_batch_target_frames = 12288`), grouped-query direct-matmul cross-modal attention with fused K/V projection, selective `torch.compile` (`backbone_compile_mode = "default"`) on stateless CUDA sub-blocks (preserving clean `state_dict` keys & ONNX export), single-sync batched rollout finiteness check (`check_for_nan = False`, `check_rollout_finite = True`), `learning_rate = 1e-3` (`adaptive`, `desired_kl = 0.02`, `min_learning_rate = 5e-5`), `gamma = 0.99`, `lam = 0.95`, `clip_param = 0.2`, `entropy_coef = 0.002`, `value_loss_coef = 1.0`, `use_clipped_value_loss = True`, `max_grad_norm = 1.0`, `max_iterations = 20000`, `save_interval = 200`.

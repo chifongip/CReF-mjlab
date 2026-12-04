@@ -2,7 +2,13 @@
 
 from cref_mjlab.mdp.actions import G1LowerBodyPdAction, G1LowerBodyPdActionCfg
 from cref_mjlab.mdp.foothold import FootholdPlacementReward, extract_foothold_candidates
-from cref_mjlab.mdp.observations import lower_body_joint_pos_rel, lower_body_joint_vel
+from cref_mjlab.mdp.observations import (
+  cached_base_ang_vel,
+  cached_base_lin_vel,
+  cached_projected_gravity,
+  lower_body_joint_pos_rel,
+  lower_body_joint_vel,
+)
 from cref_mjlab.mdp.rewards import (
   FeetAirTimeReward,
   FeetContactReward,
@@ -43,6 +49,9 @@ __all__ = [
   "ang_vel_xy_l2",
   "ankle_pos_l2",
   "base_height_exp",
+  "cached_base_ang_vel",
+  "cached_base_lin_vel",
+  "cached_projected_gravity",
   "dof_pos_limits",
   "dof_vel_limits",
   "extract_foothold_candidates",

@@ -52,9 +52,21 @@ uv run train CReF-G1-Full \
 
 ## Full-Scale Training (GPU Server)
 
+Single-GPU (`4096` envs, ~5 GB VRAM):
+
 ```bash
 uv run train CReF-G1-Full \
   --env.scene.num-envs 4096 \
+  --agent.max-iterations 20000 \
+  --agent.logger wandb
+```
+
+Multi-GPU DDP (`--gpu-ids all`, keeping total environments at `4096` by setting `--env.scene.num-envs $((4096 / N_GPUS))`, e.g., `1024` per GPU on 4 GPUs):
+
+```bash
+uv run train CReF-G1-Full \
+  --gpu-ids all \
+  --env.scene.num-envs 1024 \
   --agent.max-iterations 20000 \
   --agent.logger wandb
 ```

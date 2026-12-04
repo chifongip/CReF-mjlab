@@ -12,6 +12,7 @@ from mjlab.entity import Entity
 from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.sensor import ContactSensor, RayCastSensor
 
+from cref_mjlab.mdp.kinematics_cache import get_site_pos_w
 from cref_mjlab.mdp.rewards import foot_vertical_contact_mask
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
   from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 _EYE3_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_COMPILED_FOOTHOLD_CORE: dict[str, object] = {}
 
 
 def _get_eye3(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -29,6 +31,103 @@ def _get_eye3(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     eye = torch.eye(3, device=device, dtype=dtype).view(1, 1, 3, 3)
     _EYE3_CACHE[key] = eye
   return eye
+
+
+def _extract_foothold_core(
+  points_local: torch.Tensor,
+  points_world: torch.Tensor,
+  valid_mask: torch.Tensor,
+  forward_min_x: torch.Tensor,
+  h_min_t: torch.Tensor,
+  eye: torch.Tensor,
+  window_x_steps: int,
+  window_y_steps: int,
+  r_th: float,
+  eta_th: float,
+  min_pts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  # Command-conditioned forward gating.
+  gated_valid = valid_mask & (
+    points_local[..., 0] >= forward_min_x.view(-1, 1, 1)
+  )
+
+  m_count = points_local.shape[0]
+  dtype = points_world.dtype
+  v_f = gated_valid.to(dtype)  # [M, Nx, Ny]
+
+  # Center each foot's point cloud around its masked valid mean to keep coordinates
+  # O(1 m) and avoid float32 cancellation in E[p p^T] - E[p]E[p]^T.
+  pts_zeroed = torch.where(gated_valid.unsqueeze(-1), points_world, 0.0)
+  total_valid = v_f.sum(dim=(1, 2), keepdim=True).clamp(min=1.0).unsqueeze(-1)
+  origin = pts_zeroed.sum(dim=(1, 2), keepdim=True) / total_valid  # [M, 1, 1, 3]
+  p = torch.where(gated_valid.unsqueeze(-1), points_world - origin, 0.0)
+  px, py, pz = p[..., 0], p[..., 1], p[..., 2]
+
+  # Pack 10 sufficient-statistic channels [v, x, y, z, xx, xy, xz, yy, yz, zz]
+  # and sum over every (window_x_steps x window_y_steps) stride-1 window via avg_pool2d.
+  feats = torch.stack(
+    (v_f, px, py, pz, px * px, px * py, px * pz, py * py, py * pz, pz * pz),
+    dim=1,
+  )
+  area = float(window_x_steps * window_y_steps)
+  sums = F.avg_pool2d(
+    feats, kernel_size=(window_x_steps, window_y_steps), stride=1
+  ) * area  # [M, 10, Wx, Wy]
+  sums = sums.flatten(2).transpose(1, 2)  # [M, K, 10]
+  num_win = sums.shape[1]
+
+  counts = sums[..., 0]  # [M, K]
+  has_enough = counts >= (min_pts - 0.5)
+  denom_mean = counts.clamp(min=1.0).unsqueeze(-1)
+  mu_rel = sums[..., 1:4] / denom_mean  # [M, K, 3]
+  mu = mu_rel + origin.squeeze(1)  # [M, K, 3]
+
+  # Eq. (17): Sample covariance (sum(p p^T) - n * mu_rel mu_rel^T) / max(n - 1, 1).
+  denom_cov = (counts - 1.0).clamp(min=1.0)
+  mx, my, mz = mu_rel[..., 0], mu_rel[..., 1], mu_rel[..., 2]
+  c00 = (sums[..., 4] - counts * mx * mx) / denom_cov
+  c01 = (sums[..., 5] - counts * mx * my) / denom_cov
+  c02 = (sums[..., 6] - counts * mx * mz) / denom_cov
+  c11 = (sums[..., 7] - counts * my * my) / denom_cov
+  c12 = (sums[..., 8] - counts * my * mz) / denom_cov
+  c22 = (sums[..., 9] - counts * mz * mz) / denom_cov
+  cov = torch.stack(
+    (
+      torch.stack((c00, c01, c02), dim=-1),
+      torch.stack((c01, c11, c12), dim=-1),
+      torch.stack((c02, c12, c22), dim=-1),
+    ),
+    dim=-2,
+  )
+  cov = torch.where(has_enough.view(m_count, num_win, 1, 1), cov, eye)
+
+  # Eq. (18): Closed-form 3x3 symmetric eigendecomposition (avoids cuSOLVER O(GB) workspace).
+  lambda_1, normal_1 = _sym_eigh_3x3_smallest(cov)
+
+  # Eq. (19): Roughness rho = sqrt(max(lambda_1, 0)).
+  roughness = torch.sqrt(lambda_1.clamp(min=0.0))
+
+  # Eq. (20): Planar, approximately horizontal, and not recessed.
+  cand_valid = (
+    has_enough
+    & (roughness < r_th)
+    & (normal_1[..., 2].abs() > eta_th)
+    & (mu[..., 2] > h_min_t)
+  )
+  cand_pos_w = torch.where(cand_valid.unsqueeze(-1), mu, 0.0)
+  return cand_pos_w, cand_valid
+
+
+def _get_compiled_foothold_core():
+  fn = _COMPILED_FOOTHOLD_CORE.get("fn")
+  if fn is not None:
+    return fn
+  try:
+    fn = torch.compile(_extract_foothold_core, mode="default", dynamic=True)
+  except Exception:
+    fn = _extract_foothold_core
+  _COMPILED_FOOTHOLD_CORE["fn"] = fn
+  return fn
 
 
 def extract_foothold_candidates(
@@ -74,88 +173,34 @@ def extract_foothold_candidates(
     empty_valid = points_world.new_zeros((0, 0), dtype=torch.bool)
     return empty_pos, empty_valid
 
-  # Command-conditioned forward gating.
-  gated_valid = valid_mask & (
-    points_local[..., 0] >= forward_min_x.view(-1, 1, 1)
-  )
-
   m_count = points_local.shape[0]
   dtype = points_world.dtype
-  v_f = gated_valid.to(dtype)  # [M, Nx, Ny]
-
-  # Center each foot's point cloud around its masked valid mean to keep coordinates
-  # O(1 m) and avoid float32 cancellation in E[p p^T] - E[p]E[p]^T.
-  pts_zeroed = torch.where(gated_valid.unsqueeze(-1), points_world, 0.0)
-  total_valid = v_f.sum(dim=(1, 2), keepdim=True).clamp(min=1.0).unsqueeze(-1)
-  origin = pts_zeroed.sum(dim=(1, 2), keepdim=True) / total_valid  # [M, 1, 1, 3]
-  p = torch.where(gated_valid.unsqueeze(-1), points_world - origin, 0.0)
-  px, py, pz = p[..., 0], p[..., 1], p[..., 2]
-
-  # Pack 10 sufficient-statistic channels [v, x, y, z, xx, xy, xz, yy, yz, zz]
-  # and sum over every (window_x_steps x window_y_steps) stride-1 window via avg_pool2d.
-  feats = torch.stack(
-    (v_f, px, py, pz, px * px, px * py, px * pz, py * py, py * pz, pz * pz),
-    dim=1,
-  )
-  area = float(window_x_steps * window_y_steps)
-  sums = F.avg_pool2d(
-    feats, kernel_size=(window_x_steps, window_y_steps), stride=1
-  ) * area  # [M, 10, Wx, Wy]
-  sums = sums.flatten(2).transpose(1, 2)  # [M, K, 10]
-  num_win = sums.shape[1]
-
-  counts = sums[..., 0]  # [M, K]
   min_pts = (
     window_x_steps * window_y_steps
     if min_points_per_window is None
     else min_points_per_window
   )
-  has_enough = counts >= (min_pts - 0.5)
-  denom_mean = counts.clamp(min=1.0).unsqueeze(-1)
-  mu_rel = sums[..., 1:4] / denom_mean  # [M, K, 3]
-  mu = mu_rel + origin.squeeze(1)  # [M, K, 3]
-
-  # Eq. (17): Sample covariance (sum(p p^T) - n * mu_rel mu_rel^T) / max(n - 1, 1).
-  denom_cov = (counts - 1.0).clamp(min=1.0)
-  mx, my, mz = mu_rel[..., 0], mu_rel[..., 1], mu_rel[..., 2]
-  c00 = (sums[..., 4] - counts * mx * mx) / denom_cov
-  c01 = (sums[..., 5] - counts * mx * my) / denom_cov
-  c02 = (sums[..., 6] - counts * mx * mz) / denom_cov
-  c11 = (sums[..., 7] - counts * my * my) / denom_cov
-  c12 = (sums[..., 8] - counts * my * mz) / denom_cov
-  c22 = (sums[..., 9] - counts * mz * mz) / denom_cov
-  cov = torch.stack(
-    (
-      torch.stack((c00, c01, c02), dim=-1),
-      torch.stack((c01, c11, c12), dim=-1),
-      torch.stack((c02, c12, c22), dim=-1),
-    ),
-    dim=-2,
-  )
-  eye = _get_eye3(points_world.device, dtype)
-  cov = torch.where(has_enough.view(m_count, num_win, 1, 1), cov, eye)
-
-  # Eq. (18): Closed-form 3x3 symmetric eigendecomposition (avoids cuSOLVER O(GB) workspace).
-  lambda_1, normal_1 = _sym_eigh_3x3_smallest(cov)
-
-  # Eq. (19): Roughness rho = sqrt(max(lambda_1, 0)).
-  roughness = torch.sqrt(lambda_1.clamp(min=0.0))
-
   h_min_t = torch.as_tensor(h_min, device=points_world.device, dtype=dtype)
   if h_min_t.ndim == 0:
     h_min_t = h_min_t.view(1, 1)
   else:
     h_min_t = h_min_t.view(m_count, 1)
+  eye = _get_eye3(points_world.device, dtype)
 
-  # Eq. (20): Planar, approximately horizontal, and not recessed.
-  cand_valid = (
-    has_enough
-    & (roughness < r_th)
-    & (normal_1[..., 2].abs() > eta_th)
-    & (mu[..., 2] > h_min_t)
+  core_fn = _get_compiled_foothold_core() if points_world.is_cuda else _extract_foothold_core
+  return core_fn(
+    points_local,
+    points_world,
+    valid_mask,
+    forward_min_x,
+    h_min_t,
+    eye,
+    window_x_steps,
+    window_y_steps,
+    r_th,
+    eta_th,
+    min_pts,
   )
-  cand_pos_w = torch.where(cand_valid.unsqueeze(-1), mu, 0.0)
-  return cand_pos_w, cand_valid
 
 
 def _sym_eigh_3x3_smallest(cov: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -234,8 +279,13 @@ class FootholdPlacementReward(ManagerTermBase):
     if len(site_ids) != 2:
       raise ValueError(f"Expected 2 foot center sites, got {site_names}")
     self.foot_site_ids = torch.tensor(site_ids, dtype=torch.long, device=self.device)
+    self._foot_site_ids_tuple: tuple[int, ...] = tuple(int(i) for i in site_ids)
 
     ray_sensor: RayCastSensor = env.scene[self.ray_sensor_name]
+    if hasattr(ray_sensor, "set_context") and getattr(ray_sensor, "_ctx", None) is None:
+      scene_ctx = getattr(env.scene, "sensor_context", None)
+      if scene_ctx is not None:
+        ray_sensor.set_context(scene_ctx)
     self.nx, self.ny = self._infer_grid_shape(ray_sensor)
     dx, dy = self._infer_grid_spacing(ray_sensor)
     self._patch_half_size = np.array(
@@ -406,23 +456,33 @@ class FootholdPlacementReward(ManagerTermBase):
     liftoff = self._prev_contact & ~in_contact  # [B, 2]
     touchdown = ~self._prev_contact & in_contact  # [B, 2]
 
-    foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
+    foot_pos_w = get_site_pos_w(
+      env, self.robot, self.foot_site_ids, key_tuple=self._foot_site_ids_tuple
+    )  # [B, 2, 3]
 
     if torch.any(liftoff):
       lo_env, lo_foot = torch.where(liftoff)
       ray_sensor: RayCastSensor = env.scene[self.ray_sensor_name]
-      ray_data = ray_sensor.data
-      n_rays = self.nx * self.ny
-      # RayCastData stores [B, F * N, ...] in frame-major order.
-      hit_pos_w = ray_data.hit_pos_w.view(self.num_envs, 2, n_rays, 3)
-      dists = ray_data.distances.view(self.num_envs, 2, n_rays)
-      frame_pos_w = ray_data.frame_pos_w  # [B, 2, 3]
-      frame_quat_w = ray_data.frame_quat_w  # [B, 2, 4]
+      if hasattr(ray_sensor, "raycast_subset"):
+        scene_ctx = getattr(env.scene, "sensor_context", None)
+        rc = scene_ctx.render_context if scene_ctx is not None else None
+        sel_hits, sel_dists, sel_fpos, sel_fquat = ray_sensor.raycast_subset(
+          lo_env, lo_foot, rc=rc
+        )
+        sel_valid = sel_dists >= 0.0
+      else:
+        ray_data = ray_sensor.data
+        n_rays = self.nx * self.ny
+        # RayCastData stores [B, F * N, ...] in frame-major order.
+        hit_pos_w = ray_data.hit_pos_w.view(self.num_envs, 2, n_rays, 3)
+        dists = ray_data.distances.view(self.num_envs, 2, n_rays)
+        frame_pos_w = ray_data.frame_pos_w  # [B, 2, 3]
+        frame_quat_w = ray_data.frame_quat_w  # [B, 2, 4]
 
-      sel_hits = hit_pos_w[lo_env, lo_foot]  # [M, N, 3]
-      sel_valid = dists[lo_env, lo_foot] >= 0.0
-      sel_fpos = frame_pos_w[lo_env, lo_foot]  # [M, 3]
-      sel_fquat = frame_quat_w[lo_env, lo_foot]  # [M, 4]
+        sel_hits = hit_pos_w[lo_env, lo_foot]  # [M, N, 3]
+        sel_valid = dists[lo_env, lo_foot] >= 0.0
+        sel_fpos = frame_pos_w[lo_env, lo_foot]  # [M, 3]
+        sel_fquat = frame_quat_w[lo_env, lo_foot]  # [M, 4]
 
       # Yaw-only forward (+X) axis in world XY plane from (w, x, y, z) quaternion.
       qw, qx, qy, qz = sel_fquat.unbind(dim=-1)

@@ -45,7 +45,8 @@ class DepthTokenizer(nn.Module):
   def forward(self, depth: torch.Tensor) -> torch.Tensor:
     """Encode depth [B, 1, H, W] into local tokens [B, N, d]."""
     feat = self.conv(depth)  # [B, d, Gh, Gw]
-    tokens = feat.flatten(2).transpose(1, 2)  # [B, N, d]
+    # Permute before reshape so channels_last (NHWC) conv output is a zero-copy view.
+    tokens = feat.permute(0, 2, 3, 1).reshape(feat.shape[0], self.num_tokens, self.token_dim)
     if self.pos_embed is not None:
       return tokens + self.pos_embed
     return tokens
@@ -140,10 +141,10 @@ class CrossModalAttention(nn.Module):
   def project_kv(self, z_d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Project depth tokens [U, N, d] into multi-head K, V each [U, H, N, D]."""
     e_d = self.ln_depth(z_d)  # [U, N, d]
-    _, w_k, w_v = self.attn.in_proj_weight.chunk(3, dim=0)
+    w_kv = self.attn.in_proj_weight[self.token_dim :]  # [2*d, d]
     u_count, n_tok, _ = e_d.shape
-    k = F.linear(e_d, w_k).view(u_count, n_tok, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-    v = F.linear(e_d, w_v).view(u_count, n_tok, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+    kv = F.linear(e_d, w_kv).view(u_count, n_tok, 2, self.num_heads, self.head_dim)
+    k, v = kv.permute(2, 0, 3, 1, 4).unbind(0)
     return k, v
 
   def attend_preprojected(
@@ -156,6 +157,33 @@ class CrossModalAttention(nn.Module):
     scores = torch.matmul(q, k.transpose(-2, -1)) * self._scale  # [B, H, 1, N]
     attn_out = torch.matmul(F.softmax(scores, dim=-1), v).reshape(b_count, self.token_dim)
     e_bar = F.linear(attn_out, self.attn.out_proj.weight, self.attn.out_proj.bias)
+    return torch.cat([e_p, e_bar], dim=-1)
+
+  def attend_grouped(
+    self,
+    e_p: torch.Tensor,
+    k_u: torch.Tensor,
+    v_u: torch.Tensor,
+    flat_pos: torch.Tensor,
+    g_max: int,
+  ) -> torch.Tensor:
+    """Compute x_t = [e_p; MHA(Q, K, V)] without materializing expanded K, V copies.
+
+    Queries sharing a unique depth frame are grouped into ``[U, H, G_max, D]`` via
+    ``flat_pos`` (indices in ``[0, U * G_max)``), attended directly against
+    ``k_u, v_u`` of shape ``[U, H, N, D]``, and gathered back to ``[M, d]``.
+    Unused or bucket-padded slots are never gathered and receive strictly zero gradient.
+    """
+    u_count = k_u.shape[0]
+    w_q = self.attn.in_proj_weight[: self.token_dim]
+    q_v = F.linear(self.ln_proprio(e_p), w_q)  # [M, d]
+    q_grp = q_v.new_zeros((u_count * g_max, self.token_dim))
+    q_grp[flat_pos] = q_v
+    q_grp = q_grp.view(u_count, g_max, self.num_heads, self.head_dim).transpose(1, 2)
+    scores = torch.matmul(q_grp, k_u.transpose(-2, -1)) * self._scale  # [U, H, G, N]
+    attn_grp = torch.matmul(F.softmax(scores, dim=-1), v_u)  # [U, H, G, D]
+    attn_v = attn_grp.transpose(1, 2).reshape(u_count * g_max, self.token_dim)[flat_pos]
+    e_bar = F.linear(attn_v, self.attn.out_proj.weight, self.attn.out_proj.bias)
     return torch.cat([e_p, e_bar], dim=-1)
 
   def forward(self, e_p: torch.Tensor, z_d: torch.Tensor) -> torch.Tensor:

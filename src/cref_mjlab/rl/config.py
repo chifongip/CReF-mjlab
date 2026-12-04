@@ -56,6 +56,11 @@ class CReFPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   use_clipped_value_loss: bool = True
   clip_param: float = 0.2
   use_mixed_precision: bool = True
+  mixed_precision_dtype: Literal["float16", "bfloat16"] = "float16"
+  micro_batch_target_frames: int = 12288
+  depth_cnn_chunk_size: int = 512
+  backbone_compile_mode: str | None = "default"
+  check_rollout_finite: bool = True
   vel_estimator_loss_coef: float = 1.0
   vel_obs_key: str = "priv_base_lin_vel"
 
@@ -72,6 +77,7 @@ class CReFRunnerCfg(RslRlOnPolicyRunnerCfg):
   logger: str = "tensorboard"
   wandb_project: str = "cref-mjlab"
   upload_model: bool = False
+  check_for_nan: bool = False
   obs_groups: dict[str, tuple[str, ...]] = field(
     default_factory=lambda: {
       "actor": ("proprio", "depth"),

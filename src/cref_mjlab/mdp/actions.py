@@ -53,6 +53,12 @@ class G1LowerBodyPdAction(ActionTerm):
       raise ValueError("G1LowerBodyPdAction requires all 14 upper-body joints.")
 
     self.all_joint_ids = torch.tensor(all_ids, dtype=torch.long, device=self.device)
+    self._all_joints_contiguous = (
+      all_ids == list(range(len(all_ids))) and len(all_ids) == self._entity.num_joints
+    )
+    self._all_joint_selector: torch.Tensor | slice = (
+      slice(None) if self._all_joints_contiguous else self.all_joint_ids
+    )
     self.lower_joint_ids = torch.tensor(lower_ids, dtype=torch.long, device=self.device)
     self.upper_joint_ids = torch.tensor(upper_ids, dtype=torch.long, device=self.device)
 
@@ -65,6 +71,7 @@ class G1LowerBodyPdAction(ActionTerm):
     self.effort_limits = torch.tensor(
       G1_MODEL["effort_limits_nm"], dtype=torch.float32, device=self.device
     )
+    self._neg_effort_limits = -self.effort_limits
     self.q0_all = torch.tensor(
       G1_MODEL["standing_joint_position_rad"], dtype=torch.float32, device=self.device
     )
@@ -106,11 +113,19 @@ class G1LowerBodyPdAction(ActionTerm):
     )
 
   def apply_actions(self) -> None:
-    q = self._entity.data.joint_pos[:, self.all_joint_ids]
-    qd = self._entity.data.joint_vel[:, self.all_joint_ids]
-    torques = self.kp * (self._target_pos_all - q) - self.kd * qd
-    self.torques.copy_(torques.clamp(-self.effort_limits, self.effort_limits))
-    self._entity.set_joint_effort_target(self.torques, joint_ids=self.all_joint_ids)
+    if self._all_joints_contiguous:
+      q = self._entity.data.joint_pos
+      qd = self._entity.data.joint_vel
+    else:
+      q = self._entity.data.joint_pos[:, self.all_joint_ids]
+      qd = self._entity.data.joint_vel[:, self.all_joint_ids]
+    torch.sub(self._target_pos_all, q, out=self.torques)
+    self.torques.mul_(self.kp)
+    self.torques.addcmul_(qd, self.kd, value=-1.0)
+    self.torques.clamp_(min=self._neg_effort_limits, max=self.effort_limits)
+    self._entity.set_joint_effort_target(
+      self.torques, joint_ids=None if self._all_joints_contiguous else self.all_joint_ids
+    )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:

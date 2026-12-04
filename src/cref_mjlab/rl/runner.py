@@ -5,11 +5,21 @@ from __future__ import annotations
 import torch
 from mjlab.rl import MjlabOnPolicyRunner
 
+from cref_mjlab.sensors.selective_sense import install_selective_depth_runtime
+
 
 class CReFOnPolicyRunner(MjlabOnPolicyRunner):
   """On-policy runner supporting full training checkpoints and actor-only playback checkpoints."""
 
   export_onnx_on_save: bool = False
+
+  def __init__(self, env, train_cfg: dict, log_dir: str | None = None, device: str = "cpu") -> None:
+    super().__init__(env, train_cfg, log_dir=log_dir, device=device)
+    unwrapped = getattr(self.env, "unwrapped", None)
+    if unwrapped is not None and hasattr(unwrapped, "observation_manager"):
+      depth_term = install_selective_depth_runtime(unwrapped)
+      if depth_term is not None and hasattr(self.alg, "attach_depth_obs_term"):
+        self.alg.attach_depth_obs_term(depth_term)
 
   def save_playback_checkpoint(self, path: str, infos: dict | None = None) -> None:
     """Save a lightweight actor-only checkpoint for playback and evaluation."""
