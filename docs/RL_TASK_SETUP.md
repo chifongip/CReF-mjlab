@@ -77,7 +77,7 @@ Primary configuration sources:
 | :--- | :--- | :--- | :--- |
 | `cam_front_depth` | `CameraSensorCfg` | `robot/torso_link`, `pos=(0.15, 0.06, 0.02)`, `quat=(0.664463, 0.241845, -0.241845, -0.664463)` (`50°` downward pitch, Sec. III.A) | `64 × 48` (`W × H`), `fovy = 69.0°`, `data_types=("depth",)`, `enabled_geom_groups=(0, 3)` (terrain group `0` + calibrated analytic robot capsule/sphere self-occlusion in group `3`, matching Section II.D) |
 | `terrain_scan` | `RayCastSensorCfg` | `robot/pelvis`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.6, 1.0), resolution=0.1, offset=(0.2, 0.0), z_offset=1.0)` (`17 × 11 = 187` rays), `max_distance=6.0`, terrain only (`group 0`) |
-| `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.04, 0, -0.035)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.12, 0.24), resolution=0.04, offset=(0.48, 0.0), z_offset=1.2)` (`29 × 7 = 203` rays/foot), `max_distance=4.0`, terrain only (`group 0`) |
+| `foot_pointcloud` | `RayCastSensorCfg` | Sites `(left_foot_center, right_foot_center)` at `(0.04, 0, -0.035)` on `ankle_roll_link`, `ray_alignment="yaw"` | `ElevatedGridPatternCfg(size=(1.68, 0.24), resolution=0.04, offset=(0.76, 0.0), z_offset=1.5)` (`43 × 7 = 301` rays/foot, `local_x ∈ [-0.08, +1.60] m`), `max_distance=4.0`, terrain only (`group 0`) |
 | `feet_ground_contact` | `ContactSensorCfg` | `^(left_ankle_roll_link|right_ankle_roll_link)$` vs. `terrain` | `fields=("found", "force")`, `reduce="netforce"` (world frame, vertical ground load via `|F_z|`), `num_slots=1` |
 
 ---
@@ -145,9 +145,9 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | `stumble` | $\mathbb{I}(\exists f : \|F_{xy}^f\| > 5 \|F_z^f\| \land \|F_{xy}^f\| > 1)$ | `-10.0` | Horizontal impact vs. normal force |
 
 **Foothold Placement Parameters (`FootholdPlacementReward`)**:
-- Forward gating: `local_x >= 0.5 * max(v_x_cmd, 0)` (`forward_gate_time_s = 0.5 s`).
+- Forward gating: `local_x >= 0.5 * max(v_x_cmd, 0) - 1e-4` (`forward_gate_time_s = 0.5 s`, `forward_eps = 1e-4 m` to absorb `float32` grid/rotation rounding at exact `4 cm` multiples).
 - Candidate windows: `7 × 3` grid cells (`24 cm × 8 cm` center-to-center span at `4 cm` stride), `min_points_per_window = 21` (requires full valid `7 × 3` windows so partial boundary slivers straddling `forward_min_x` or missing rays are rejected).
-- Acceptance thresholds (Eq. 20): roughness `r_th = 0.015 m`, horizontality `eta_th = 0.95`, non-recessed `h_min = z_foot_liftoff - 0.45 m`.
+- Acceptance thresholds (Eq. 20): roughness `r_th = 0.015 m`, horizontality `eta_th = 0.95`, non-recessed `h_min = z_foot_liftoff - 0.55 m` (`recess_margin = 0.55 m`, accommodating `0.40–0.46 m` hard/OOD descents with 2-step liftoff vertical rise while rejecting `-0.60 m` 3-step plunges and `-1.50 m` gap pits).
 - Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** using 2-step OR `contact_filt` (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.05 m` and forward-command gate `v_x_cmd >= 0.1 m/s` (`min_cmd_speed = 0.1`, preventing standing, pure in-place turns, and lateral/backward commands from farming forward candidates at `forward_min_x = 0`).
 - Playback debug visualization (`debug_vis`): disabled during training (`False`), enabled in `play=True` (`True`, toggleable via Viser's `Debug Viz -> foothold_placement` checkbox); renders liftoff candidate centers (cyan/orange spheres for left/right foot, muted in stance) and highlights the swinging foot's nearest $x$-$z$ candidate with a green sphere, yaw-aligned support patch box, and foot-to-candidate arrow.
 
@@ -222,7 +222,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
   - Velocity estimator: `LSTM(54+32=86, 128) → Linear(128, 3)`, detached before $\mathcal{P}_\phi$, supervised by `vel_estimator_loss_coef = 1.0`.
   - Proprio tokenizer $\mathcal{P}_\phi$: MLP `57 → 128 → 128` (ELU).
   - **Cross-Modal Attention**: Single-projection 4-head `nn.MultiheadAttention(embed_dim=128, num_heads=4, bias=False)` (`head_dim=32`) with `q = LN(e_p)` and `k = v = LN(z_d)` $\to x_t \in \mathbb{R}^{256}$ (matching Eq. 9–11 without duplicate Q/K/V linear layers).
-  - **Contact & Foothold Detection**: Uses `foot_vertical_contact_mask` (`|F_z^f| > threshold`) for MuJoCo `netforce` primary→secondary sign, and `ElevatedGridPatternCfg` vertical ray origins (`+1.2 m` on `foot_pointcloud`, `+1.0 m` on `terrain_scan`) so elevated treads/platforms are always struck from above.
+  - **Contact & Foothold Detection**: Uses `foot_vertical_contact_mask` (`|F_z^f| > threshold`) for MuJoCo `netforce` primary→secondary sign, and `ElevatedGridPatternCfg` vertical ray origins (`+1.5 m` on `foot_pointcloud`, `+1.0 m` on `terrain_scan`) so elevated treads/platforms are always struck from above.
   - **Evaluation Utilities (`cref_mjlab.rl.eval_utils`)**: Configures fixed forward commands in `env_cfg.commands["twist"]` prior to env construction, tracks pre-reset traversal displacement before `vec_env.step()` auto-resets, and exports evaluation helpers cleanly for standalone scripts in `scripts/`.
   - GRF: `LayerNorm(256) → Linear(256, 256) → ELU → Linear(256, 512)` $\to c_t, g_t \in \mathbb{R}^{256}$.
   - Recurrent Fusion: `GRU(256, 256) → Linear(256, 256, bias=False)` + Highway Gate `Linear(512, 256) + Sigmoid`.

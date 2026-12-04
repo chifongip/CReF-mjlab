@@ -65,7 +65,7 @@ Reproduce **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoi
    - G1 torso stability (adapted from `RPL-mjlab`): `torso_orientation` (`weight=1.0`, $\sigma=0.05$) and `torso_ang_vel_xy` (`weight=-0.2`) to stabilize the 3-DoF waist and torso-mounted `cam_front_depth` without locking waist roll/pitch balance assistance.
    - Observation normalization & scales: `obs_normalization=True` on actor `proprio` and critic, with standard `RPL-mjlab` scales (`base_ang_vel=0.25`, `joint_vel=0.05`, `terrain_height_scan=1.0`; `priv_base_lin_vel` unscaled).
    - Training terrains: `RPL-mjlab`-style `8 m × 8 m` (+ `1 m` connector, `2 m` central spawn pad) omni-directional obstacle-only square tiles (`stairs_up`, `stairs_down`, concentric `gap`, concentric `platform`, 25% each, 4 columns, no flat column) across 10 continuous curriculum rows (`riser ∈ [0.02, 0.20] m`, `platform ∈ [0.02, 0.40] m`, `gap ∈ [0.10, 0.75] m`, `max_init_terrain_level=0`), preserving Table II/III linear evaluation tracks.
-   - Foothold placement: full `7 × 3` (`21`-point) windows at `4 cm` stride (`min_points_per_window = 21`); $r_{\text{th}} = 0.015\text{ m}$, $\eta_{\text{th}} = 0.95$, $h_{\min} = z_{\text{foot,liftoff}} - 0.45\text{ m}$, $s_{xz} = 0.05\text{ m}$, 2-step OR `contact_filt`, and forward-command gate `v_x_cmd >= 0.1 m/s` (`min_cmd_speed = 0.1`).
+   - Foothold placement: full `7 × 3` (`21`-point) windows at `4 cm` stride (`min_points_per_window = 21`); $r_{\text{th}} = 0.015\text{ m}$, $\eta_{\text{th}} = 0.95$, $h_{\min} = z_{\text{foot,liftoff}} - 0.55\text{ m}$, `forward_eps = 1e-4 m`, $s_{xz} = 0.05\text{ m}$, 2-step OR `contact_filt`, and forward-command gate `v_x_cmd >= 0.1 m/s` (`min_cmd_speed = 0.1`).
 
 ---
 

@@ -635,7 +635,7 @@ def fcqr_foothold_penalty(
   )
   local_offsets = getattr(ray_sensor, "_local_offsets", None)
   if local_offsets is not None:
-    foot_ray_mask = torch.linalg.norm(local_offsets[:, :2], dim=-1) <= foot_radius
+    foot_ray_mask = torch.linalg.norm(local_offsets[:, :2], dim=-1) <= (foot_radius + 1e-4)
     if bool(foot_ray_mask.any()):
       dz = dz[:, :, foot_ray_mask]
   bad_ratio = (dz > edge_height_diff).float().mean(dim=-1)  # [B, 2]

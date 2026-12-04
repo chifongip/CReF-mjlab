@@ -102,6 +102,8 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   assert term.s_xz == pytest.approx(0.05)
   assert term.min_cmd_speed == pytest.approx(0.1)
   assert term.min_points_per_window == 21
+  assert term.recess_margin == pytest.approx(0.55)
+  assert term.forward_eps == pytest.approx(1e-4)
 
   # Pre-populate a valid candidate directly under left foot at (0.0, 0.20, 0.10).
   term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
@@ -205,7 +207,7 @@ def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None
   # Reference two-pass unfold + einsum covariance.
   from cref_mjlab.mdp.foothold import _sym_eigh_3x3_smallest
 
-  gated = valid_mask & (pts_local[..., 0] >= fwd_min_x.view(-1, 1, 1))
+  gated = valid_mask & (pts_local[..., 0] >= (fwd_min_x.view(-1, 1, 1) - 1e-4))
   win_w = pts_world.unfold(1, wx_k, 1).unfold(2, wy_k, 1)
   win_v = gated.unfold(1, wx_k, 1).unfold(2, wy_k, 1)
   k_cnt = win_w.shape[1] * win_w.shape[2]
@@ -323,6 +325,118 @@ def test_foothold_debug_vis_renders_swing_and_stance_candidates() -> None:
   assert not vis_off.spheres and not vis_off.boxes and not vis_off.arrows
 
 
+def test_forward_gating_float32_boundary_tolerance() -> None:
+  """Verify float32 grid/rotation rounding does not drop exact forward_min_x columns."""
+  size_x, size_y, res, offset_x = 1.68, 0.24, 0.04, 0.76
+  xs = torch.arange(-size_x / 2, size_x / 2 + res * 0.5, res, dtype=torch.float32) + offset_x
+  ys = torch.arange(-size_y / 2, size_y / 2 + res * 0.5, res, dtype=torch.float32)
+  # Confirm raw float32 grid arithmetic drops xs[7] slightly below exact 0.20 m.
+  assert xs[7].item() < 0.20
+  gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+  pts = torch.stack([gx, gy, torch.zeros_like(gx)], dim=-1).unsqueeze(0)
+  # Also simulate ~1e-5 m world-frame subtraction/rotation jitter on every X ray.
+  pts_jittered = pts.clone()
+  pts_jittered[..., 0] -= 1e-5
+  valid = torch.ones((1, xs.numel(), ys.numel()), dtype=torch.bool)
+
+  for test_pts in (pts, pts_jittered):
+    for fwd_min, expected_min_cx in ((0.20, 0.32), (0.40, 0.52)):
+      cand_pos, cand_valid = extract_foothold_candidates(
+        points_local=test_pts,
+        points_world=test_pts,
+        valid_mask=valid,
+        forward_min_x=torch.tensor([fwd_min], dtype=torch.float32),
+      )
+      accepted_x = cand_pos[cand_valid][..., 0]
+      assert accepted_x.numel() > 0
+      assert accepted_x.min().item() == pytest.approx(expected_min_cx, abs=1e-4)
+      assert accepted_x.max().item() == pytest.approx(1.48, abs=1e-4)
+
+  # Confirm zero tolerance would have dropped the 0.20 m column (regression guard).
+  cand_pos_zero, cand_valid_zero = extract_foothold_candidates(
+    points_local=pts,
+    points_world=pts,
+    valid_mask=valid,
+    forward_min_x=torch.tensor([0.20], dtype=torch.float32),
+    forward_eps=0.0,
+  )
+  assert cand_pos_zero[cand_valid_zero][..., 0].min().item() == pytest.approx(0.36, abs=1e-4)
+
+
+def test_large_gap_far_landing_visibility_and_fcqr_near_foot_unchanged() -> None:
+  """Verify extended 43x7 grid sees far landings across 0.75/0.80 m gaps without altering FCQR."""
+  res = 0.04
+  xs_new = torch.arange(-0.84, 0.84 + res * 0.5, res, dtype=torch.float32) + 0.76
+  xs_old = torch.arange(-0.56, 0.56 + res * 0.5, res, dtype=torch.float32) + 0.48
+  ys = torch.arange(-0.12, 0.12 + res * 0.5, res, dtype=torch.float32)
+  assert xs_new.numel() == 43
+  assert xs_new[0].item() == pytest.approx(-0.08, abs=1e-5)
+  assert xs_new[-1].item() == pytest.approx(1.60, abs=1e-5)
+
+  # Near-foot rays within FCQR foot_radius=0.12 m (+ 1e-4 float32 tol) must match the original grid.
+  gx_n, gy_n = torch.meshgrid(xs_new, ys, indexing="xy")
+  gx_o, gy_o = torch.meshgrid(xs_old, ys, indexing="xy")
+  off_n = torch.stack([gx_n.flatten(), gy_n.flatten()], dim=-1)
+  off_o = torch.stack([gx_o.flatten(), gy_o.flatten()], dim=-1)
+  near_n = off_n[torch.linalg.norm(off_n, dim=-1) <= 0.12 + 1e-4]
+  near_o = off_o[torch.linalg.norm(off_o, dim=-1) <= 0.12 + 1e-4]
+  assert near_n.shape == near_o.shape == (28, 2)
+  assert torch.allclose(near_n, near_o, atol=1e-5)
+
+  gx, gy = torch.meshgrid(xs_new, ys, indexing="ij")
+  valid = torch.ones((1, xs_new.numel(), ys.numel()), dtype=torch.bool)
+  fwd_min = torch.tensor([0.30], dtype=torch.float32)  # v_x = 0.6 m/s
+
+  # Hard (0.75 m) and OOD (0.80 m) gaps must expose far-side candidates from typical trailing-foot
+  # liftoff distances (d_edge = 0.35..0.55 m), with zero total-candidate dead zone on 0.75 m gap.
+  for gap_w, d_edge in ((0.75, 0.40), (0.75, 0.55), (0.80, 0.45)):
+    gz = torch.where((gx > d_edge) & (gx < d_edge + gap_w), -1.5, 0.0)
+    pts = torch.stack([gx, gy, gz], dim=-1).unsqueeze(0)
+    cand_pos, cand_valid = extract_foothold_candidates(
+      points_local=pts, points_world=pts, valid_mask=valid, forward_min_x=fwd_min
+    )
+    far_x = cand_pos[cand_valid][..., 0]
+    assert bool((far_x > d_edge + gap_w).any()), (
+      f"Expected far-landing candidates for gap={gap_w} m at d_edge={d_edge} m"
+    )
+
+  for de_cm in range(0, 81, 2):
+    d_edge = de_cm / 100.0
+    gz = torch.where((gx > d_edge) & (gx < d_edge + 0.75), -1.5, 0.0)
+    pts = torch.stack([gx, gy, gz], dim=-1).unsqueeze(0)
+    _, cand_valid = extract_foothold_candidates(
+      points_local=pts, points_world=pts, valid_mask=valid, forward_min_x=fwd_min
+    )
+    assert bool(cand_valid.any()), f"Zero-candidate dead zone on 0.75 m gap at d_edge={d_edge} m"
+
+
+def test_recess_margin_accepts_descents_and_rejects_plunge_and_pit() -> None:
+  """Verify recess_margin=0.55 handles +6 cm liftoff rise on hard/OOD descents while blocking -0.60/-1.50 m."""
+  pts_local, pts_world = _make_grid(nx=15, ny=5)
+  valid = torch.ones((1, 15, 5), dtype=torch.bool)
+  h_min = 0.06 - 0.55  # z_foot_liftoff = +0.06 m above departed step/platform
+
+  for target_z, should_accept in (
+    (-0.40, True),   # Hard 0.20 m stair step +2 or 0.40 m platform floor
+    (-0.43, True),   # OOD 0.43 m platform floor
+    (-0.46, True),   # OOD 0.23 m stair step +2
+    (-0.60, False),  # Hard 0.20 m stair step +3 (3-step plunge)
+    (-1.50, False),  # Recessed gap pit floor
+  ):
+    pts_w = pts_world.clone()
+    pts_w[..., 2] = target_z
+    _, cand_valid = extract_foothold_candidates(
+      points_local=pts_local,
+      points_world=pts_w,
+      valid_mask=valid,
+      forward_min_x=torch.tensor([0.0]),
+      h_min=h_min,
+    )
+    assert bool(cand_valid.any()) is should_accept, (
+      f"Expected accept={should_accept} for target_z={target_z} with h_min={h_min}"
+    )
+
+
 def test_play_env_cfg_enables_foothold_debug_vis() -> None:
   from cref_mjlab.tasks.g1_cref_env_cfg import make_g1_cref_env_cfg
 
@@ -331,8 +445,14 @@ def test_play_env_cfg_enables_foothold_debug_vis() -> None:
   fcqr_play_cfg = make_g1_cref_env_cfg(play=True, use_fcqr=True)
 
   assert train_cfg.rewards["foothold_placement"].params["debug_vis"] is False
+  assert train_cfg.rewards["foothold_placement"].params["recess_margin"] == pytest.approx(0.55)
   assert play_cfg.rewards["foothold_placement"].params["debug_vis"] is True
   assert "foothold_placement" not in fcqr_play_cfg.rewards
+
+  foot_pc_cfg = next(s for s in train_cfg.scene.sensors if s.name == "foot_pointcloud")
+  assert foot_pc_cfg.pattern.size == (1.68, 0.24)
+  assert foot_pc_cfg.pattern.offset == (0.76, 0.0)
+  assert foot_pc_cfg.pattern.z_offset == pytest.approx(1.5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")
@@ -429,3 +549,75 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   plat_valid = plat_pc.data.distances >= 0.0
   assert int((plat_valid & (torch.abs(plat_hit_z - 0.40) < 0.02)).sum()) > 10
   plat_env.close()
+
+  # 3. Verify extended foot_pointcloud finds far-side foothold candidates across a 0.75 m hard gap.
+  gap_cfg = load_env_cfg("CReF-G1-Full", play=False)
+  gap_cfg.scene.num_envs = 2
+  gap_cfg.scene.terrain = make_cref_eval_terrain_cfg("gap", "hard")
+  gap_cfg.terminations.pop("out_of_terrain_bounds", None)
+  gap_cfg.curriculum = {}
+  gap_env = ManagerBasedRlEnv(cfg=gap_cfg, device="cuda:0")
+  gap_env.reset()
+  gap_robot = gap_env.scene["robot"]
+  gap_actions = torch.zeros(2, 15, device="cuda:0")
+  for _ in range(5):
+    gap_env.step(gap_actions)
+  # Gap spans local x in [2.50, 3.25] (spawn_x=1.20 -> env_origin + [1.30, 2.05]).
+  # Place robot ~0.35 m behind the gap edge and confirm liftoff at vx=0.6 m/s.
+  gap_cmd = gap_env.command_manager.get_term("twist")
+  gap_cmd.vel_command_b[:, 0] = 0.6
+  gap_pose = gap_robot.data.root_link_pose_w.clone()
+  gap_pose[:, 0] = gap_env.scene.env_origins[:, 0] + 0.90
+  gap_pose[:, 1] = gap_env.scene.env_origins[:, 1]
+  gap_pose[:, 2] += 0.15
+  gap_pose[:, 3:] = torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda:0")
+  gap_robot.write_root_link_pose_to_sim(gap_pose)
+  gap_env.sim.forward()
+  gap_env.sim.sense()
+  gap_fh = gap_env.reward_manager.get_term_cfg("foothold_placement").func
+  gap_fh(gap_env)
+  gap_fh(gap_env)
+  far_edge_x = gap_env.scene.env_origins[:, 0].view(2, 1, 1) + 2.05
+  far_valid = gap_fh._cand_valid & (gap_fh._cand_pos_w[..., 0] > far_edge_x)
+  assert far_valid.any(dim=-1).all(), "Expected far-side foothold candidates across 0.75 m hard gap"
+  gap_env.close()
+
+  # 4. Verify recess_margin=0.55 retains Step +2 (-0.40 m) on hard descending stairs with +6 cm lift.
+  desc_cfg = load_env_cfg("CReF-G1-Full", play=False)
+  desc_cfg.scene.num_envs = 2
+  desc_cfg.scene.terrain = make_cref_eval_terrain_cfg("stairs", "hard")
+  desc_cfg.terminations.pop("out_of_terrain_bounds", None)
+  desc_cfg.curriculum = {}
+  desc_env = ManagerBasedRlEnv(cfg=desc_cfg, device="cuda:0")
+  desc_env.reset()
+  desc_robot = desc_env.scene["robot"]
+  # Top landing spans local x in [4.90, 6.40] at z=1.60 m (spawn_x=1.20 -> origin + [3.70, 5.20]).
+  # Descending steps: step 1 [6.40, 6.70] z=1.40, step 2 [6.70, 7.00] z=1.20, step 3 [7.00, 7.30] z=1.00.
+  # Settle on top landing near descent edge, then lift by +0.06 m at vx=0.6 m/s.
+  desc_pose = desc_robot.data.root_link_pose_w.clone()
+  desc_pose[:, 0] = desc_env.scene.env_origins[:, 0] + 5.05
+  desc_pose[:, 1] = desc_env.scene.env_origins[:, 1]
+  desc_pose[:, 2] = 1.60 + 0.80
+  desc_pose[:, 3:] = torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda:0")
+  desc_robot.write_root_link_pose_to_sim(desc_pose)
+  desc_actions = torch.zeros(2, 15, device="cuda:0")
+  for _ in range(5):
+    desc_env.step(desc_actions)
+  desc_cmd = desc_env.command_manager.get_term("twist")
+  desc_cmd.vel_command_b[:, 0] = 0.6
+  desc_pose = desc_robot.data.root_link_pose_w.clone()
+  desc_pose[:, 0] = desc_env.scene.env_origins[:, 0] + 5.05
+  desc_pose[:, 1] = desc_env.scene.env_origins[:, 1]
+  desc_pose[:, 2] += 0.06
+  desc_pose[:, 3:] = torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda:0")
+  desc_robot.write_root_link_pose_to_sim(desc_pose)
+  desc_env.sim.forward()
+  desc_env.sim.sense()
+  desc_fh = desc_env.reward_manager.get_term_cfg("foothold_placement").func
+  desc_fh(desc_env)
+  desc_fh(desc_env)
+  step2_valid = desc_fh._cand_valid & (torch.abs(desc_fh._cand_pos_w[..., 2] - 1.20) < 0.02)
+  step3_valid = desc_fh._cand_valid & (torch.abs(desc_fh._cand_pos_w[..., 2] - 1.00) < 0.02)
+  assert step2_valid.any(dim=-1).all(), "Expected Step +2 (-0.40 m) candidates on hard stair descent"
+  assert not step3_valid.any(), "Step +3 (-0.60 m) plunge must remain rejected by recess_margin=0.55"
+  desc_env.close()

@@ -40,13 +40,14 @@ def extract_foothold_candidates(
   window_y_steps: int = 3,
   r_th: float = 0.015,
   eta_th: float = 0.95,
-  h_min: torch.Tensor | float = -0.45,
+  h_min: torch.Tensor | float = -0.55,
   min_points_per_window: int | None = None,
+  forward_eps: float = 1e-4,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Extract supportable foothold candidate means from foot point-cloud grids.
 
   Implements CReF Section II.C (Eq. 17-21):
-  - Applies command-conditioned forward gating (x_local >= forward_min_x).
+  - Applies command-conditioned forward gating (x_local >= forward_min_x - forward_eps).
   - Partitions points into overlapping 24 cm x 10 cm windows with 4 cm stride.
   - Computes per-window mean and covariance, eigen-decomposition, and roughness.
   - Filters windows by roughness < r_th, |v_{1,z}| > eta_th, and mu_z > h_min.
@@ -64,6 +65,8 @@ def extract_foothold_candidates(
     min_points_per_window: Minimum valid points required to form a window covariance
       (defaults to ``window_x_steps * window_y_steps`` so partial windows straddling
       ``forward_min_x`` or missing-ray boundaries are rejected).
+    forward_eps: Small tolerance (m) absorbing float32 grid/rotation rounding at exact
+      ``forward_min_x`` boundaries without admitting preceding 4 cm grid columns.
 
   Returns:
     cand_pos_w: [M, K, 3] candidate world means (zeroed where invalid).
@@ -74,9 +77,9 @@ def extract_foothold_candidates(
     empty_valid = points_world.new_zeros((0, 0), dtype=torch.bool)
     return empty_pos, empty_valid
 
-  # Command-conditioned forward gating.
+  # Command-conditioned forward gating (with float32 boundary tolerance).
   gated_valid = valid_mask & (
-    points_local[..., 0] >= forward_min_x.view(-1, 1, 1)
+    points_local[..., 0] >= (forward_min_x.view(-1, 1, 1) - forward_eps)
   )
 
   m_count = points_local.shape[0]
@@ -213,10 +216,11 @@ class FootholdPlacementReward(ManagerTermBase):
     self.command_name: str = str(params.get("command_name", "twist"))
     self.r_th: float = float(params.get("r_th", 0.015))
     self.eta_th: float = float(params.get("eta_th", 0.95))
-    self.recess_margin: float = float(params.get("recess_margin", 0.45))
+    self.recess_margin: float = float(params.get("recess_margin", 0.55))
     self.s_xz: float = float(params.get("s_xz", 0.05))
     self.min_cmd_speed: float = float(params.get("min_cmd_speed", 0.1))
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))
+    self.forward_eps: float = float(params.get("forward_eps", 1e-4))
     self.contact_force_threshold: float = float(
       params.get("contact_force_threshold", 5.0)
     )
@@ -461,6 +465,7 @@ class FootholdPlacementReward(ManagerTermBase):
         eta_th=self.eta_th,
         h_min=h_min,
         min_points_per_window=self.min_points_per_window,
+        forward_eps=self.forward_eps,
       )
       self._cand_pos_w[lo_env, lo_foot] = cand_pos
       self._cand_valid[lo_env, lo_foot] = cand_valid

@@ -44,7 +44,7 @@ Implemented in [rewards.py](../src/cref_mjlab/mdp/rewards.py), [g1_cref_env_cfg.
 
 ### Unchanged Terms (Preserved Verbatim)
 - `lin_vel_tracking = 2.5`, `orientation = 1.0`, `torso_orientation = 1.0`, `feet_contact = 1.5` (`window_s = 0.20 s`, 2-step OR `contact_filt`), `feet_y_distance = 0.1`, `base_height = 0.8` (`0.75 m`), `lin_vel_z = -1.0`, `ang_vel_xy = -0.05`, `torso_ang_vel_xy = -0.2`, `action_rate = -0.01`, `action_smoothness = -0.01`, `foot_slip = -0.2`, `foot_impact_acc = -0.5`, `foot_impact_vel = -1.5`, `dof_pos_limits = -10.0`, `dof_vel_limits = -0.6`, `stumble = -10.0`.
-- Foothold extraction parameters: `window_x_steps = 7`, `window_y_steps = 3`, `min_points_per_window = 21`, `r_th = 0.015`, `eta_th = 0.95`, `recess_margin = 0.45`, `s_xz = 0.05`, `min_cmd_speed = 0.1` (`v_x_cmd >= 0.1`).
+- Foothold extraction parameters: `window_x_steps = 7`, `window_y_steps = 3`, `min_points_per_window = 21`, `r_th = 0.015`, `eta_th = 0.95`, `recess_margin = 0.55`, `forward_eps = 1e-4`, `s_xz = 0.05`, `min_cmd_speed = 0.1` (`v_x_cmd >= 0.1`).
 
 ---
 
