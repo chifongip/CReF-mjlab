@@ -1,0 +1,39 @@
+# CReF-mjlab MuJoCo sim2sim configuration.
+# General settings (DDS, Xbox joystick, elastic band, physics/viewer rates) match RPL-mjlab.
+# Camera pose comes from the MJCF (cam_front_depth: 50 deg downward pitch, fovy 69 deg).
+ROBOT_SCENE: scene_g1_29dof_cref_terrains.xml
+DOMAIN_ID: 0
+INTERFACE: lo
+USE_JOYSTICK: true
+JOYSTICK_TYPE: xbox
+JOYSTICK_DEVICE: 0
+SIMULATE_DT: 0.005
+VIEWER_DT: 0.02
+ENABLE_ELASTIC_BAND: true
+BAND_ATTACHED_LINK: torso_link
+USE_RENDERER: true
+ROBOT_CFG:
+  ROBOT_TYPE: g1_29dof
+  FREE_BASE: false
+  USE_SENSOR: false
+  NUM_MOTORS: 29
+  NUM_JOINTS: 29
+  # Matches src/cref_mjlab/assets/robots/g1/g1_model.json effort_limits_nm.
+  motor_effort_limit_list: [88.0, 139.0, 88.0, 139.0, 35.0, 35.0, 88.0, 139.0, 88.0, 139.0, 35.0, 35.0, 88.0, 35.0,
+    35.0, 25.0, 25.0, 25.0, 25.0, 25.0, 5.0, 5.0, 25.0, 25.0, 25.0, 25.0, 25.0, 5.0, 5.0]
+  cameras:
+    poses:
+      cam_front_depth: {}
+    props:
+      image_type: depth
+      width: 64
+      height: 48
+      if_resize: false
+      resized_width: 64
+      resized_height: 48
+      vertical_fov: 69.0
+      near_clip: 0.1
+      far_clip: 3.0
+      frame_rate: 20
+      image_show: false
+      depth_delay: 0

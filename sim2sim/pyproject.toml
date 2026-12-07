@@ -1,0 +1,31 @@
+[project]
+name = "cref-mjlab-sim2sim"
+version = "0.1.0"
+description = "Standalone UV environment for CReF-mjlab MuJoCo sim2sim"
+# Cyclone DDS 0.10.2 ships a Linux wheel for CPython 3.10.
+requires-python = "==3.10.*"
+dependencies = [
+    "glfw",
+    "gymnasium==1.3.0",
+    "imageio",
+    "imageio-ffmpeg==0.6.0",
+    "mujoco==3.17.0",
+    "numpy",
+    "onnxruntime",
+    "pygame==2.6.1",
+    "pyyaml",
+    "cref-mjlab",
+    "unitree-sdk2py==1.0.1",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+constraint-dependencies = ["GitPython>=3.1.59", "lxml>=6.1.0"]
+
+[tool.uv.sources]
+cref-mjlab = { path = "..", editable = true }
+unitree-sdk2py = { git = "https://github.com/unitreerobotics/unitree_sdk2_python.git", rev = "432dd0655d0c88c301d53762c932ce88ebc35563" }

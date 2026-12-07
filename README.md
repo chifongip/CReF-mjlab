@@ -120,3 +120,54 @@ uv run play CReF-G1-Full --checkpoint-file latest --num-envs 16 --viewer viser
   ```bash
   uv run python scripts/analyze_highway_gate.py --task CReF-G1-Full --checkpoint /path/to/model_20000.pt
   ```
+
+## MuJoCo Sim2Sim
+
+Export any trained `.pt` checkpoint (full or actor-only playback checkpoint) to a deterministic ONNX model:
+
+```bash
+uv run python scripts/export_onnx.py \
+  --task CReF-G1-Full \
+  --checkpoint /path/to/model_20000.pt \
+  --output /path/to/model_20000.onnx
+```
+
+Sync the standalone Python 3.10 sim2sim environment (required for `unitree-sdk2py` / Cyclone DDS on Linux x86-64; leaves the root Python 3.13 MJLab environment untouched):
+
+```bash
+./sim2sim-env.sh setup
+```
+
+Run the MuJoCo simulator and standalone CReF policy in two terminals (Xbox controller on by default, or pass `--no-joystick` + `--input keyboard` for terminal control):
+
+```bash
+# Terminal 1: MuJoCo simulator (spawns on flat ground facing stairs up -> gaps -> stairs down -> platforms)
+./sim2sim-env.sh sim
+# Or disable gamepad and override spawn:
+./sim2sim-env.sh sim --no-joystick --spawn 0 0 0.8
+
+# Terminal 2: Standalone 50 Hz CReF recurrent ONNX policy
+./sim2sim-env.sh policy --model-path /path/to/model_20000.onnx
+# Or with keyboard control:
+./sim2sim-env.sh policy --model-path /path/to/model_20000.onnx --input keyboard
+```
+
+| Action | Xbox controller | Policy terminal (`--input keyboard`) |
+| :--- | :--- | :--- |
+| Initialize stand pose & reset RNN | `A` + `X` | `i` |
+| Start policy | `Start` | `]` |
+| Toggle stand / walk | `R2` | `=` |
+| Drive | Left stick (forward), right stick (yaw) | `w`/`s` (forward), `q`/`e` (yaw) |
+| Zero velocity | `L2` | `z` |
+| Stop policy (hold pose) | `B` + `Y` | `o` |
+| Fixed forward speed / KP tuning | `A+up/down`, `L1+R1`, `Y/A+left/right`, `A+Y` | — |
+
+In the MuJoCo window, `7`/`8` raise/lower the elastic band, `9` toggles/releases it, `3`–`6` move its anchor, and `R` toggles follow-camera recording to `logs/sim2sim/simulation.mp4`.
+
+Validate headlessly without a display or gamepad:
+
+```bash
+./sim2sim-env.sh run python -m pytest -v tests/sim2sim
+./sim2sim-env.sh run python scripts/check_sim2sim.py /path/to/model_20000.onnx \
+  --output logs/sim2sim/headless.json
+```

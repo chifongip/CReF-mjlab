@@ -7,8 +7,8 @@ name = "cref-mjlab"
 version = "0.1.0"
 description = "Reproduction of CReF (Cross-modal and Recurrent Fusion) for depth-conditioned Unitree G1 locomotion in MJLab"
 readme = "README.md"
-requires-python = ">=3.11,<3.15"
-dependencies = ["mjlab"]
+requires-python = ">=3.10,<3.15"
+dependencies = ["mjlab; python_version >= '3.11'"]
 
 [project.optional-dependencies]
 cu130 = ["torch>=2.14.0"]
@@ -27,6 +27,7 @@ dev = [
 cref = "cref_mjlab.tasks"
 
 [tool.uv]
+environments = ["python_version >= '3.11'"]
 conflicts = [[{ extra = "cu130" }, { extra = "cu126" }, { extra = "cpu" }]]
 constraint-dependencies = ["GitPython>=3.1.59", "lxml>=6.1.0"]
 required-environments = [

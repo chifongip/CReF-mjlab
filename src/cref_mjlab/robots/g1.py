@@ -284,6 +284,68 @@ def build_g1_spec(
   return spec
 
 
+def build_g1_sim2sim_spec(
+  *,
+  root_pos: tuple[float, float, float] = (0.0, 0.0, 0.8),
+) -> mujoco.MjSpec:
+  """Build the standalone MuJoCo sim2sim G1 spec directly from ``build_g1_spec()``.
+
+  Aligns kinematics, inertias, 33 analytic collision primitives (including 7 sole
+  capsules per foot), 4 contact excludes, joint armatures, 29 motor effort limits,
+  and ``cam_front_depth`` 1-to-1 with CReF training.
+  """
+  spec = build_g1_spec(contact_priority=1, enable_self_collisions=True)
+  spec.modelname = "g1_29dof_cref"
+  spec.body("pelvis").pos = root_pos
+
+  # Apply joint armatures and 29 effort-limited motor actuators from g1_model.json.
+  joints_by_name = {j.name: j for j in spec.joints}
+  for name, effort, armature in zip(
+    ALL_JOINT_NAMES,
+    G1_MODEL["effort_limits_nm"],
+    G1_MODEL["joint_armature"],
+    strict=True,
+  ):
+    joints_by_name[name].armature = float(armature)
+    act = spec.add_actuator()
+    act.name = name.removesuffix("_joint")
+    act.trntype = mujoco.mjtTrn.mjTRN_JOINT
+    act.target = name
+    act.ctrllimited = True
+    act.ctrlrange = (-float(effort), float(effort))
+
+  # Remove training-only foot raycast sites so they do not appear as spheres in the viewer.
+  for site in list(spec.sites):
+    spec.delete(site)
+
+  # Attach CReF's single front depth camera (50 deg downward pitch, fovy 69 deg).
+  spec.body("torso_link").add_camera(
+    name="cam_front_depth",
+    pos=CAM_FRONT_DEPTH_POS,
+    quat=CAM_FRONT_DEPTH_QUAT,
+    fovy=CAM_FRONT_DEPTH_FOVY,
+  )
+
+  return spec
+
+
+def export_g1_sim2sim_xml(
+  output_path: Path,
+  *,
+  root_pos: tuple[float, float, float] = (0.0, 0.0, 0.8),
+  meshdir: str = "../robots/g1/meshes",
+) -> Path:
+  """Serialize ``build_g1_sim2sim_spec()`` to a portable MJCF with relative ``meshdir``."""
+  spec = build_g1_sim2sim_spec(root_pos=root_pos)
+  spec.compile()
+  xml = spec.to_xml()
+  abs_meshdir = str((ASSET_ROOT / "robots" / G1_MODEL["urdf_file"]).parent / "meshes")
+  xml = xml.replace(f'meshdir="{abs_meshdir}"', f'meshdir="{meshdir}"')
+  output_path.parent.mkdir(parents=True, exist_ok=True)
+  output_path.write_text(xml)
+  return output_path
+
+
 def make_g1_cfg() -> EntityCfg:
   """Create MJLab EntityCfg for Unitree G1 using g1_model.json hardware parameters."""
   from mjlab.actuator import BuiltinMotorActuatorCfg
