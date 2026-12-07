@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from mjlab.entity import Entity
@@ -230,6 +229,7 @@ class FootholdPlacementReward(ManagerTermBase):
       params.get("min_points_per_window", self.window_x_steps * self.window_y_steps)
     )
     self._debug_vis_enabled: bool = bool(params.get("debug_vis", False))
+    self.vis_history_len: int = max(0, int(params.get("vis_history_len", 10)))
 
     self.robot: Entity = env.scene["robot"]
     site_ids, site_names = self.robot.find_sites(
@@ -241,15 +241,6 @@ class FootholdPlacementReward(ManagerTermBase):
 
     ray_sensor: RayCastSensor = env.scene[self.ray_sensor_name]
     self.nx, self.ny = self._infer_grid_shape(ray_sensor)
-    dx, dy = self._infer_grid_spacing(ray_sensor)
-    self._patch_half_size = np.array(
-      [
-        max(0.5 * (self.window_x_steps - 1) * dx, 0.02),
-        max(0.5 * (self.window_y_steps - 1) * dy, 0.02),
-        0.003,
-      ],
-      dtype=np.float64,
-    )
     wx = self.nx - self.window_x_steps + 1
     wy = self.ny - self.window_y_steps + 1
     if wx <= 0 or wy <= 0:
@@ -279,6 +270,22 @@ class FootholdPlacementReward(ManagerTermBase):
       self.num_envs, 2, dtype=torch.float32, device=self.device
     )
 
+    self._vis_hist_cand_pos = torch.zeros(
+      self.num_envs, self.vis_history_len, 3, dtype=torch.float32, device=self.device
+    )
+    self._vis_hist_actual_pos = torch.zeros(
+      self.num_envs, self.vis_history_len, 3, dtype=torch.float32, device=self.device
+    )
+    self._vis_hist_foot_idx = torch.zeros(
+      self.num_envs, self.vis_history_len, dtype=torch.long, device=self.device
+    )
+    self._vis_hist_valid = torch.zeros(
+      self.num_envs, self.vis_history_len, dtype=torch.bool, device=self.device
+    )
+    self._vis_hist_count = torch.zeros(
+      self.num_envs, dtype=torch.long, device=self.device
+    )
+
   @staticmethod
   def _infer_grid_shape(ray_sensor: RayCastSensor) -> tuple[int, int]:
     offsets = ray_sensor._local_offsets  # [N, 3]
@@ -293,96 +300,109 @@ class FootholdPlacementReward(ManagerTermBase):
     return nx, ny
 
   @staticmethod
-  def _infer_grid_spacing(ray_sensor: RayCastSensor) -> tuple[float, float]:
-    offsets = ray_sensor._local_offsets  # [N, 3]
-    xs = torch.unique(torch.round(offsets[:, 0] * 1000))
-    ys = torch.unique(torch.round(offsets[:, 1] * 1000))
-    dx = (
-      float((xs[-1] - xs[0]).item()) / (1000.0 * (xs.numel() - 1))
-      if xs.numel() > 1
-      else 0.04
-    )
-    dy = (
-      float((ys[-1] - ys[0]).item()) / (1000.0 * (ys.numel() - 1))
-      if ys.numel() > 1
-      else 0.04
-    )
-    return dx, dy
+  def _select_best_candidates(
+    foot_pos: torch.Tensor,
+    cands: torch.Tensor,
+    valid: torch.Tensor,
+    fwd_xy: torch.Tensor,
+    tie_tol: float = 1e-4,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return exact min x-z distance (Eq. 22) and laterally tie-broken candidate index."""
+    diff = foot_pos.unsqueeze(1) - cands  # [M, K, 3]
+    dx = diff[..., 0] * fwd_xy[:, 0:1] + diff[..., 1] * fwd_xy[:, 1:2]
+    dy = -diff[..., 0] * fwd_xy[:, 1:2] + diff[..., 1] * fwd_xy[:, 0:1]
+    dz = diff[..., 2]
+    dist_xz = torch.sqrt(dx * dx + dz * dz + 1e-12)
+    dist_xz = torch.where(valid, dist_xz, torch.full_like(dist_xz, 1e6))
+
+    min_dist, _ = dist_xz.min(dim=-1)  # [M]
+    near_min = valid & (dist_xz <= (min_dist.unsqueeze(-1) + tie_tol))
+    tie_score = torch.where(near_min, dy.abs(), torch.full_like(dy, 1e6))
+    _, best_idx = tie_score.min(dim=-1)  # [M]
+    return min_dist, best_idx
+
+  def _record_vis_history(
+    self,
+    td_env: torch.Tensor,
+    td_foot: torch.Tensor,
+    cand_pos: torch.Tensor,
+    actual_pos: torch.Tensor,
+  ) -> None:
+    """Append valid touchdown (selected candidate, actual placement) pairs to ring buffer."""
+    # Process one foot index at a time so simultaneous dual-foot touchdowns in the
+    # same environment write to consecutive slots rather than colliding.
+    for foot_idx in (0, 1):
+      mask = td_foot == foot_idx
+      if not torch.any(mask):
+        continue
+      envs = td_env[mask]
+      slots = self._vis_hist_count[envs] % self.vis_history_len
+      self._vis_hist_cand_pos[envs, slots] = cand_pos[mask]
+      self._vis_hist_actual_pos[envs, slots] = actual_pos[mask]
+      self._vis_hist_foot_idx[envs, slots] = foot_idx
+      self._vis_hist_valid[envs, slots] = True
+      self._vis_hist_count[envs] += 1
 
   def debug_vis(self, visualizer: DebugVisualizer) -> None:
-    """Visualize liftoff-extracted foothold candidates in the active viewer.
+    """Visualize all valid foothold candidates plus the last N selected and actual placements.
 
-    For each visualized environment and foot:
-    - Draws all valid foothold candidate centers as color-coded spheres
-      (left: cyan, right: orange; bright/larger while swinging, muted/smaller in stance).
-    - While a foot is swinging, highlights its nearest candidate in the liftoff-aligned
-      x-z plane (Eq. 22) with a green sphere, a yaw-aligned support patch box, and an
-      arrow from the current foot center to that candidate.
+    For each visualized environment, renders spheres only:
+    - All current valid liftoff-extracted candidates: yellow (bright/larger in swing,
+      muted/smaller in stance).
+    - Up to ``vis_history_len`` (default 10) most recent completed touchdowns across
+      both feet: green sphere for each selected candidate and cyan (left) / orange
+      (right) sphere for each actual foot placement.
     """
     if not self._debug_vis_enabled:
       return
 
-    swing_colors = (
-      (0.10, 0.85, 0.95, 0.85),  # Left foot (cyan)
-      (1.00, 0.55, 0.10, 0.85),  # Right foot (orange)
+    actual_colors = (
+      (0.10, 0.85, 0.95, 1.0),  # Left foot (cyan)
+      (1.00, 0.55, 0.10, 1.0),  # Right foot (orange)
     )
-    stance_colors = (
-      (0.25, 0.45, 0.50, 0.85),  # Left foot grounded (muted teal)
-      (0.55, 0.35, 0.20, 0.85),  # Right foot grounded (muted amber)
-    )
-    best_sphere_color = (0.15, 1.00, 0.25, 0.85)
-    best_patch_color = (0.15, 1.00, 0.25, 0.45)
-    best_arrow_color = (0.15, 1.00, 0.25, 0.85)
-
-    foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
+    cand_selected_color = (0.15, 1.00, 0.25, 0.55)
+    all_cand_swing_color = (0.95, 0.85, 0.20, 0.60)
+    all_cand_stance_color = (0.60, 0.55, 0.25, 0.35)
 
     for env_idx in visualizer.get_env_indices(self.num_envs):
       for foot_idx in (0, 1):
-        valid = self._cand_valid[env_idx, foot_idx]
-        if not bool(torch.any(valid).item()):
+        cand_valid = self._cand_valid[env_idx, foot_idx]
+        if not bool(torch.any(cand_valid).item()):
           continue
-
-        cands = self._cand_pos_w[env_idx, foot_idx][valid].detach().cpu().numpy()
+        cands = self._cand_pos_w[env_idx, foot_idx][cand_valid].detach().cpu().numpy()
         swinging = not bool(self._prev_contact[env_idx, foot_idx].item())
-        color = swing_colors[foot_idx] if swinging else stance_colors[foot_idx]
-        radius = 0.014 if swinging else 0.009
-
+        color = all_cand_swing_color if swinging else all_cand_stance_color
+        radius = 0.009 if swinging else 0.006
         for pt in cands:
           visualizer.add_sphere(center=pt, radius=radius, color=color)
 
-        if not swinging:
-          continue
+      if self.vis_history_len <= 0:
+        continue
+      valid = self._vis_hist_valid[env_idx]
+      if not bool(torch.any(valid).item()):
+        continue
 
-        fpos = foot_pos_w[env_idx, foot_idx].detach().cpu().numpy()
-        fwd = self._liftoff_fwd_xy[env_idx, foot_idx].detach().cpu().numpy()
-        fx, fy = float(fwd[0]), float(fwd[1])
-        diff = cands - fpos[None, :]
-        dx = diff[:, 0] * fx + diff[:, 1] * fy
-        dz = diff[:, 2]
-        best_idx = int(np.argmin(dx * dx + dz * dz))
-        best = cands[best_idx]
+      count = int(self._vis_hist_count[env_idx].item())
+      if count > 0:
+        n = min(count, self.vis_history_len)
+        start = count % self.vis_history_len if count >= self.vis_history_len else 0
+        order = [(start + i) % self.vis_history_len for i in range(n)]
+        indices = [idx for idx in order if bool(valid[idx].item())]
+      else:
+        indices = torch.where(valid)[0].tolist()
 
-        visualizer.add_sphere(center=best, radius=0.022, color=best_sphere_color)
+      cand_all = self._vis_hist_cand_pos[env_idx].detach().cpu().numpy()
+      actual_all = self._vis_hist_actual_pos[env_idx].detach().cpu().numpy()
+      foot_all = self._vis_hist_foot_idx[env_idx].detach().cpu().numpy()
 
-        patch_center = best.copy()
-        patch_center[2] += float(self._patch_half_size[2])
-        yaw_mat = np.array(
-          [[fx, -fy, 0.0], [fy, fx, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+      for idx in indices:
+        foot_idx = int(foot_all[idx])
+        visualizer.add_sphere(
+          center=cand_all[idx], radius=0.016, color=cand_selected_color
         )
-        visualizer.add_box(
-          center=patch_center,
-          size=self._patch_half_size,
-          mat=yaw_mat,
-          color=best_patch_color,
+        visualizer.add_sphere(
+          center=actual_all[idx], radius=0.012, color=actual_colors[foot_idx]
         )
-
-        if float(np.linalg.norm(best - fpos)) > 1e-3:
-          visualizer.add_arrow(
-            start=fpos,
-            end=best,
-            color=best_arrow_color,
-            width=0.008,
-          )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
@@ -394,6 +414,11 @@ class FootholdPlacementReward(ManagerTermBase):
     self._liftoff_fwd_xy[env_ids, :, 0] = 1.0
     self._liftoff_fwd_xy[env_ids, :, 1] = 0.0
     self.last_touchdown_dist[env_ids] = 0.0
+    self._vis_hist_cand_pos[env_ids] = 0.0
+    self._vis_hist_actual_pos[env_ids] = 0.0
+    self._vis_hist_foot_idx[env_ids] = 0
+    self._vis_hist_valid[env_ids] = False
+    self._vis_hist_count[env_ids] = 0
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
@@ -478,14 +503,21 @@ class FootholdPlacementReward(ManagerTermBase):
       valid = self._cand_valid[td_env, td_foot]  # [M, K]
       fwd_xy = self._liftoff_fwd_xy[td_env, td_foot]  # [M, 2]
 
-      diff = realized.unsqueeze(1) - cands  # [M, K, 3]
-      dx = diff[..., 0] * fwd_xy[:, 0:1] + diff[..., 1] * fwd_xy[:, 1:2]
-      dz = diff[..., 2]
-      dist_xz = torch.sqrt(dx * dx + dz * dz + 1e-12)
-      dist_xz = torch.where(valid, dist_xz, torch.full_like(dist_xz, 1e6))
-
-      min_dist, _ = dist_xz.min(dim=-1)  # [M]
+      min_dist, best_idx = self._select_best_candidates(
+        foot_pos=realized,
+        cands=cands,
+        valid=valid,
+        fwd_xy=fwd_xy,
+      )
       has_cand = valid.any(dim=-1)
+      if self._debug_vis_enabled and self.vis_history_len > 0 and torch.any(has_cand):
+        sel_cand = cands[torch.arange(cands.shape[0], device=self.device), best_idx]
+        self._record_vis_history(
+          td_env=td_env[has_cand],
+          td_foot=td_foot[has_cand],
+          cand_pos=sel_cand[has_cand],
+          actual_pos=realized[has_cand],
+        )
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None
       is_forward = cmd[td_env, 0] >= self.min_cmd_speed

@@ -283,42 +283,146 @@ def _make_mock_foothold_term(debug_vis: bool = True) -> FootholdPlacementReward:
   return FootholdPlacementReward(cfg, mock_env)  # type: ignore[arg-type]
 
 
-def test_foothold_debug_vis_renders_swing_and_stance_candidates() -> None:
+def test_foothold_debug_vis_renders_last_10_selected_and_actual_placements() -> None:
   term = _make_mock_foothold_term(debug_vis=True)
-  # Rotate liftoff forward axis to +Y (90 deg yaw) for left foot.
-  term._liftoff_fwd_xy[0, 0] = torch.tensor([0.0, 1.0])
-  term._prev_contact[0, 0] = False  # left swinging
-  term._prev_contact[0, 1] = True  # right in stance
+  assert term.vis_history_len == 10
 
-  # Left foot at (0.0, 0.20, 0.10): candidate 0 is closer along +Y (dy=0.05, dz=0.0)
-  # than candidate 1 (dy=0.40, dz=0.0), even though candidate 0 has a larger lateral X offset.
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]])
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]])
+  right_air = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, 0.0]]])
+  both_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]])
+  cmd = torch.tensor([[0.5, 0.0, 0.0]])
+
+  # Build a flat horizontal ray hit grid so liftoff extracts valid candidates.
+  xs = torch.arange(15, dtype=torch.float32) * 0.04
+  ys = (torch.arange(5, dtype=torch.float32) - 2.0) * 0.04
+  gx, gy = torch.meshgrid(xs, ys, indexing="xy")
+  pts = torch.stack([gx.flatten(), gy.flatten(), torch.zeros(gx.numel())], dim=-1)
+  mock_env = SimpleNamespace(
+    scene={
+      "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=planted)),
+      "foot_pointcloud": SimpleNamespace(
+        data=SimpleNamespace(
+          hit_pos_w=pts.unsqueeze(0).repeat(1, 2, 1),
+          distances=torch.ones(1, 2 * gx.numel()),
+          frame_pos_w=torch.zeros(1, 2, 3),
+          frame_quat_w=torch.tensor([[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]]),
+        )
+      ),
+    },
+    command_manager=SimpleNamespace(get_command=lambda name: cmd),
+  )
+
+  # Initial spawn contact without prior liftoff has no candidates -> nothing recorded.
+  term(mock_env)  # type: ignore[arg-type]
+  vis_empty = _RecordingVisualizer(env_idx=0)
+  term.debug_vis(vis_empty)  # type: ignore[arg-type]
+  assert not vis_empty.spheres and not vis_empty.boxes and not vis_empty.arrows
+
+  # During swing (before touchdown), all valid liftoff candidates are drawn as uniform
+  # yellow spheres without any live swing preview highlight, boxes, or arrows.
+  mock_env.scene["feet_ground_contact"].data.force = left_air
+  term(mock_env)  # type: ignore[arg-type]
+  term(mock_env)  # type: ignore[arg-type]
+  assert term._prev_contact[0, 0].item() is False
+  term._liftoff_fwd_xy[0, 0] = torch.tensor([0.0, 1.0])
+  term._cand_valid[0, 0] = False
   term._cand_pos_w[0, 0, 0] = torch.tensor([0.30, 0.25, 0.10])
   term._cand_valid[0, 0, 0] = True
   term._cand_pos_w[0, 0, 1] = torch.tensor([0.00, 0.60, 0.10])
   term._cand_valid[0, 0, 1] = True
-  # Right foot (stance) has one retained candidate.
-  term._cand_pos_w[0, 1, 0] = torch.tensor([0.10, -0.20, 0.00])
+  term.robot.data.site_pos_w[0, 0] = torch.tensor([0.0, 0.20, 0.10])
+  vis_swing = _RecordingVisualizer(env_idx=0)
+  term.debug_vis(vis_swing)  # type: ignore[arg-type]
+  assert len(vis_swing.spheres) == 2
+  assert not vis_swing.boxes and not vis_swing.arrows
+  assert vis_swing.spheres[0][1] == pytest.approx(0.009)
+  assert vis_swing.spheres[1][1] == pytest.approx(0.009)
+  assert vis_swing.spheres[0][2] == vis_swing.spheres[1][2] == (0.95, 0.85, 0.20, 0.60)
+
+  # Complete 12 touchdowns alternating feet + a simultaneous dual-foot touchdown:
+  # First, land the active left swing set up above.
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  term(mock_env)  # step #1 recorded
+
+  # Record 11 more touchdowns (steps #2..#12), ending with a simultaneous both-foot touchdown.
+  for step_idx in range(2, 11):
+    foot = step_idx % 2
+    mock_env.scene["feet_ground_contact"].data.force = left_air if foot == 0 else right_air
+    term(mock_env)  # type: ignore[arg-type]
+    term(mock_env)  # type: ignore[arg-type]
+    term._cand_valid[0, foot] = False
+    term._cand_pos_w[0, foot, 0] = torch.tensor([float(step_idx), 0.20 if foot == 0 else -0.20, 0.0])
+    term._cand_valid[0, foot, 0] = True
+    term.robot.data.site_pos_w[0, foot] = torch.tensor(
+      [float(step_idx) + 0.05, 0.20 if foot == 0 else -0.20, 0.0]
+    )
+    mock_env.scene["feet_ground_contact"].data.force = planted
+    term(mock_env)  # type: ignore[arg-type]
+
+  # Steps #11 and #12: simultaneous both-foot liftoff & touchdown in the same step.
+  mock_env.scene["feet_ground_contact"].data.force = both_air
+  term(mock_env)  # type: ignore[arg-type]
+  term(mock_env)  # type: ignore[arg-type]
+  term._cand_valid[0] = False
+  term._cand_pos_w[0, 0, 0] = torch.tensor([11.0, 0.20, 0.0])
+  term._cand_valid[0, 0, 0] = True
+  term._cand_pos_w[0, 1, 0] = torch.tensor([12.0, -0.20, 0.0])
   term._cand_valid[0, 1, 0] = True
+  term.robot.data.site_pos_w[0, 0] = torch.tensor([11.05, 0.20, 0.0])
+  term.robot.data.site_pos_w[0, 1] = torch.tensor([12.05, -0.20, 0.0])
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  term(mock_env)  # type: ignore[arg-type]
 
   vis = _RecordingVisualizer(env_idx=0)
   term.debug_vis(vis)  # type: ignore[arg-type]
 
-  # 2 left candidate spheres + 1 left best sphere + 1 right stance sphere = 4 spheres.
-  assert len(vis.spheres) == 4
-  assert len(vis.boxes) == 1
-  assert len(vis.arrows) == 1
+  # Retained current valid candidates (2 stance spheres: left=11.0, right=12.0) PLUS
+  # last 10 touchdowns: 2 + 10 * (1 cand sphere + 1 actual sphere) = 22 spheres,
+  # and no boxes or arrows.
+  n_current_cands = int(term._cand_valid[0].sum().item())
+  assert n_current_cands == 2
+  assert len(vis.spheres) == n_current_cands + 20
+  assert not vis.boxes
+  assert not vis.arrows
 
-  # Verify nearest x-z candidate (index 0 along +Y) is highlighted and targeted.
-  best_center, best_size, best_mat, _ = vis.boxes[0]
-  assert np.allclose(best_center[:2], [0.30, 0.25], atol=1e-6)
-  assert np.allclose(best_size, [0.12, 0.04, 0.003], atol=1e-6)
-  expected_yaw = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-  assert np.allclose(best_mat, expected_yaw, atol=1e-6)
-  arrow_start, arrow_end, _, _ = vis.arrows[0]
-  assert np.allclose(arrow_start, [0.0, 0.20, 0.10], atol=1e-6)
-  assert np.allclose(arrow_end, [0.30, 0.25, 0.10], atol=1e-6)
+  # Steps #1 and #2 were evicted; oldest retained is step #3 (x = 3.0), newest are #11 and #12.
+  hist_spheres = vis.spheres[n_current_cands:]
+  cand_xs = [float(s[0][0]) for s in hist_spheres[0::2]]
+  actual_xs = [float(s[0][0]) for s in hist_spheres[1::2]]
+  assert cand_xs == pytest.approx([3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+  assert actual_xs == pytest.approx([3.05, 4.05, 5.05, 6.05, 7.05, 8.05, 9.05, 10.05, 11.05, 12.05])
 
-  # Toggling _debug_vis_enabled off emits nothing.
+  # Verify lateral tie-breaking picks the candidate laterally closest to the foot
+  # at touchdown without changing d_xz, and no live swing preview is rendered beforehand.
+  term.reset()
+  term._prev_contact[0, 0] = False
+  term._liftoff_fwd_xy[0, 0] = torch.tensor([1.0, 0.0])
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.30, 0.10, 0.0])  # dy = -0.10
+  term._cand_pos_w[0, 0, 1] = torch.tensor([0.30, 0.20, 0.0])  # dy = 0.00 (laterally aligned)
+  term._cand_pos_w[0, 0, 2] = torch.tensor([0.30, 0.30, 0.0])  # dy = +0.10
+  term._cand_valid[0, 0, :3] = True
+  term.robot.data.site_pos_w[0, 0] = torch.tensor([0.30, 0.20, 0.05])
+  vis_tie = _RecordingVisualizer(env_idx=0)
+  term.debug_vis(vis_tie)  # type: ignore[arg-type]
+  assert len(vis_tie.spheres) == 3
+  assert all(s[1] == pytest.approx(0.009) for s in vis_tie.spheres)
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  term.robot.data.site_pos_w[0, 0] = torch.tensor([0.30, 0.20, 0.00])
+  term(mock_env)  # type: ignore[arg-type]
+  assert np.allclose(term._vis_hist_cand_pos[0, 0].numpy(), [0.30, 0.20, 0.0], atol=1e-6)
+
+  # Verify reset clears history and toggling _debug_vis_enabled off emits nothing.
+  term.reset()
+  vis_reset = _RecordingVisualizer(env_idx=0)
+  term.debug_vis(vis_reset)  # type: ignore[arg-type]
+  assert not vis_reset.spheres and not vis_reset.boxes and not vis_reset.arrows
+
+  term._vis_hist_cand_pos[0, 0] = torch.tensor([0.30, 0.25, 0.10])
+  term._vis_hist_actual_pos[0, 0] = torch.tensor([0.00, 0.20, 0.10])
+  term._vis_hist_foot_idx[0, 0] = 0
+  term._vis_hist_valid[0, 0] = True
+  term._vis_hist_count[0] = 1
   term._debug_vis_enabled = False
   vis_off = _RecordingVisualizer(env_idx=0)
   term.debug_vis(vis_off)  # type: ignore[arg-type]
