@@ -11,7 +11,7 @@ Reproduction of **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned H
 
 ## Validation and Commits
 
-- Verify code changes with `uv run ruff check src tests scripts` and `uv run pytest -v`.
+- Verify code changes with `uv run ruff check src tests scripts` and targeted `uv run pytest` runs covering the affected modules (for example, `uv run pytest -v tests/<test_file>.py`); reserve full `uv run pytest -v` for broad/cross-cutting changes or when explicitly requested.
 - Run bounded local smoke tests to validate training changes; run full-scale training only on explicit request.
 - Update [docs/RL_TASK_SETUP.md](docs/RL_TASK_SETUP.md) whenever task, simulation, reward, terrain, or model settings change.
 - Remove temporary `logs/` and scratch outputs before committing.
