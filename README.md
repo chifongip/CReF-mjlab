@@ -52,10 +52,38 @@ uv run train CReF-G1-Full \
 
 ## Full-Scale Training (GPU Server)
 
+Single-GPU training (`4096` envs):
+
 ```bash
 uv run train CReF-G1-Full \
   --env.scene.num-envs 4096 \
   --agent.max-iterations 20000 \
+  --agent.logger wandb
+```
+
+Multi-GPU training via `mjlab`'s `torchrunx` launcher (`--env.scene.num-envs` is **per GPU**, so 2 GPUs × `2048` matches the paper's `4096` total environments while 2 GPUs × `4096` scales to `8192` total environments):
+
+```bash
+# Use all visible GPUs (matched 4096 total envs across 2 GPUs):
+uv run train CReF-G1-Full \
+  --gpu-ids all \
+  --env.scene.num-envs 2048 \
+  --agent.max-iterations 20000 \
+  --agent.logger wandb
+
+# Select specific physical GPUs on mixed-GPU hosts (use PCI_BUS_ID to match nvidia-smi indices):
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,2 uv run train CReF-G1-Full \
+  --gpu-ids all \
+  --env.scene.num-envs 2048 \
+  --agent.max-iterations 20000 \
+  --agent.logger wandb
+
+# Resume a multi-GPU run (pass --agent.load-run so workers don't pick the newly created torchrunx dir):
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,2 uv run train CReF-G1-Full \
+  --gpu-ids all \
+  --env.scene.num-envs 2048 \
+  --agent.resume True \
+  --agent.load-run 2026-12-07_13-43-32_full \
   --agent.logger wandb
 ```
 

@@ -12,6 +12,19 @@ from rsl_rl.utils import unpad_trajectories
 from tensordict import TensorDict
 
 
+def _flatten_tensor_for_comm(tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
+  """Return a contiguous 1D view/copy for distributed collectives and whether copy-back is needed.
+
+  Handles ``torch.channels_last`` 4D Conv2d weights/gradients with a zero-copy NHWC view so
+  in-place reductions and broadcasts preserve the ``channels_last`` memory format.
+  """
+  if tensor.is_contiguous():
+    return tensor.view(-1), False
+  if tensor.ndim == 4 and tensor.is_contiguous(memory_format=torch.channels_last):
+    return tensor.permute(0, 2, 3, 1).view(-1), False
+  return tensor.contiguous().view(-1), True
+
+
 class CReFPPO(PPO):
   """PPO extended with L2 velocity estimator supervision (Section II.B.1, Eq. 7)."""
 
@@ -196,3 +209,71 @@ class CReFPPO(PPO):
       "entropy": (mean_entropy / num_updates).item(),
       "velocity_estimator": (mean_vel_loss / num_updates).item(),
     }
+
+  def broadcast_parameters(self) -> None:
+    """Broadcast model parameters and buffers across ranks (channels_last-safe)."""
+    models = [self._raw_actor, self._raw_critic]
+    if self.rnd:
+      models += [self.rnd.predictor, self.rnd.target]
+    for model in models:
+      for tensor in model.state_dict().values():
+        flat, needs_copy_back = _flatten_tensor_for_comm(tensor)
+        torch.distributed.broadcast(flat, src=0)
+        if needs_copy_back:
+          tensor.copy_(flat.view_as(tensor))
+    if hasattr(self.actor, "invalidate_rollout_cache"):
+      self.actor.invalidate_rollout_cache()
+
+  def reduce_parameters(self) -> None:
+    """Average parameter gradients across ranks in bounded buckets (channels_last-safe)."""
+    raw_params = chain(self.actor.parameters(), self.critic.parameters())
+    if self.rnd:
+      raw_params = chain(raw_params, self.rnd.parameters())
+    params = list(dict.fromkeys(raw_params))
+
+    bucket_bytes = max(1, int(self.grad_reduce_bucket_mb * 1024 * 1024))
+    grad_entries: list[tuple[torch.Tensor, torch.Tensor, bool]] = []
+    for param in params:
+      if param.grad is not None:
+        flat, needs_copy_back = _flatten_tensor_for_comm(param.grad)
+        grad_entries.append((param.grad, flat, needs_copy_back))
+
+    start = 0
+    while start < len(grad_entries):
+      orig_grad, flat_grad, needs_copy_back = grad_entries[start]
+      nbytes = flat_grad.numel() * flat_grad.element_size()
+      if nbytes > bucket_bytes:
+        chunk_numel = max(1, bucket_bytes // flat_grad.element_size())
+        for offset in range(0, flat_grad.numel(), chunk_numel):
+          chunk = flat_grad.narrow(0, offset, min(chunk_numel, flat_grad.numel() - offset))
+          torch.distributed.all_reduce(chunk, op=torch.distributed.ReduceOp.SUM)
+          chunk /= self.gpu_world_size
+        if needs_copy_back:
+          orig_grad.copy_(flat_grad.view_as(orig_grad))
+        start += 1
+        continue
+
+      filled_bytes = 0
+      end = start
+      first_dtype = flat_grad.dtype
+      while end < len(grad_entries):
+        _, g_flat, _ = grad_entries[end]
+        if g_flat.dtype != first_dtype:
+          break
+        grad_bytes = g_flat.numel() * g_flat.element_size()
+        if filled_bytes + grad_bytes > bucket_bytes:
+          break
+        filled_bytes += grad_bytes
+        end += 1
+
+      packed = torch.cat([g_flat for _, g_flat, _ in grad_entries[start:end]])
+      torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+      packed /= self.gpu_world_size
+      offset = 0
+      for orig_g, g_flat, copy_back in grad_entries[start:end]:
+        numel = g_flat.numel()
+        g_flat.copy_(packed[offset : offset + numel])
+        if copy_back:
+          orig_g.copy_(g_flat.view_as(orig_g))
+        offset += numel
+      start = end

@@ -37,7 +37,8 @@ class CReFOnPolicyRunner(MjlabOnPolicyRunner):
     3. Reset CReF recurrent hidden states and invalidate the rollout depth cache
        whenever actor weights are loaded or hot-swapped.
     """
-    loaded_dict = torch.load(path, map_location=map_location, weights_only=False)
+    effective_map_location = self.device if map_location is None else map_location
+    loaded_dict = torch.load(path, map_location=effective_map_location, weights_only=False)
 
     effective_load_cfg = load_cfg
     if effective_load_cfg is None and (
