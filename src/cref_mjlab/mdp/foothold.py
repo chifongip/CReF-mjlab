@@ -45,25 +45,26 @@ def extract_foothold_candidates(
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Extract supportable foothold candidate means from foot point-cloud grids.
 
-  Implements CReF Section II.C (Eq. 17-21):
-  - Applies command-conditioned forward gating (x_local >= forward_min_x - forward_eps).
-  - Partitions points into overlapping 24 cm x 10 cm windows with 4 cm stride.
+  Implements CReF Section II.C (Eq. 17-21) with center-based forward gating:
+  - Partitions valid ray hits into overlapping 24 cm x 8 cm (7x3) windows at 4 cm stride.
   - Computes per-window mean and covariance, eigen-decomposition, and roughness.
-  - Filters windows by roughness < r_th, |v_{1,z}| > eta_th, and mu_z > h_min.
+  - Filters windows by full-window point count, window-center forward distance
+    (mu_local_x >= forward_min_x - forward_eps), roughness < r_th, |v_{1,z}| > eta_th,
+    and mu_z > h_min.
 
   Args:
     points_local: [M, Nx, Ny, 3] point coordinates in foot-yaw frame.
     points_world: [M, Nx, Ny, 3] point coordinates in world frame.
     valid_mask: [M, Nx, Ny] boolean mask of valid ray hits.
-    forward_min_x: [M] minimum local X forward distance retained.
+    forward_min_x: [M] minimum window-center local X forward distance retained.
     window_x_steps: Window length in grid cells (7 cells at 4 cm = 24 cm span).
-    window_y_steps: Window width in grid cells (3 cells at 4 cm = 10 cm span).
+    window_y_steps: Window width in grid cells (3 cells at 4 cm = 8 cm span).
     r_th: Roughness threshold sqrt(max(lambda_1, 0)) < r_th.
     eta_th: Normal vertical alignment threshold |v_{1,z}| > eta_th.
     h_min: [M] or scalar minimum acceptable world z mean (reject recessed floors).
     min_points_per_window: Minimum valid points required to form a window covariance
       (defaults to ``window_x_steps * window_y_steps`` so partial windows straddling
-      ``forward_min_x`` or missing-ray boundaries are rejected).
+      missing-ray boundaries are rejected).
     forward_eps: Small tolerance (m) absorbing float32 grid/rotation rounding at exact
       ``forward_min_x`` boundaries without admitting preceding 4 cm grid columns.
 
@@ -76,34 +77,30 @@ def extract_foothold_candidates(
     empty_valid = points_world.new_zeros((0, 0), dtype=torch.bool)
     return empty_pos, empty_valid
 
-  # Command-conditioned forward gating (with float32 boundary tolerance).
-  gated_valid = valid_mask & (
-    points_local[..., 0] >= (forward_min_x.view(-1, 1, 1) - forward_eps)
-  )
-
   m_count = points_local.shape[0]
   dtype = points_world.dtype
-  v_f = gated_valid.to(dtype)  # [M, Nx, Ny]
+  v_f = valid_mask.to(dtype)  # [M, Nx, Ny]
 
   # Center each foot's point cloud around its masked valid mean to keep coordinates
   # O(1 m) and avoid float32 cancellation in E[p p^T] - E[p]E[p]^T.
-  pts_zeroed = torch.where(gated_valid.unsqueeze(-1), points_world, 0.0)
+  pts_zeroed = torch.where(valid_mask.unsqueeze(-1), points_world, 0.0)
   total_valid = v_f.sum(dim=(1, 2), keepdim=True).clamp(min=1.0).unsqueeze(-1)
   origin = pts_zeroed.sum(dim=(1, 2), keepdim=True) / total_valid  # [M, 1, 1, 3]
-  p = torch.where(gated_valid.unsqueeze(-1), points_world - origin, 0.0)
+  p = torch.where(valid_mask.unsqueeze(-1), points_world - origin, 0.0)
   px, py, pz = p[..., 0], p[..., 1], p[..., 2]
+  lx = torch.where(valid_mask, points_local[..., 0], 0.0)
 
-  # Pack 10 sufficient-statistic channels [v, x, y, z, xx, xy, xz, yy, yz, zz]
+  # Pack 11 sufficient-statistic channels [v, x, y, z, xx, xy, xz, yy, yz, zz, local_x]
   # and sum over every (window_x_steps x window_y_steps) stride-1 window via avg_pool2d.
   feats = torch.stack(
-    (v_f, px, py, pz, px * px, px * py, px * pz, py * py, py * pz, pz * pz),
+    (v_f, px, py, pz, px * px, px * py, px * pz, py * py, py * pz, pz * pz, lx),
     dim=1,
   )
   area = float(window_x_steps * window_y_steps)
   sums = F.avg_pool2d(
     feats, kernel_size=(window_x_steps, window_y_steps), stride=1
-  ) * area  # [M, 10, Wx, Wy]
-  sums = sums.flatten(2).transpose(1, 2)  # [M, K, 10]
+  ) * area  # [M, 11, Wx, Wy]
+  sums = sums.flatten(2).transpose(1, 2)  # [M, K, 11]
   num_win = sums.shape[1]
 
   counts = sums[..., 0]  # [M, K]
@@ -116,6 +113,7 @@ def extract_foothold_candidates(
   denom_mean = counts.clamp(min=1.0).unsqueeze(-1)
   mu_rel = sums[..., 1:4] / denom_mean  # [M, K, 3]
   mu = mu_rel + origin.squeeze(1)  # [M, K, 3]
+  mu_local_x = sums[..., 10] / counts.clamp(min=1.0)  # [M, K]
 
   # Eq. (17): Sample covariance (sum(p p^T) - n * mu_rel mu_rel^T) / max(n - 1, 1).
   denom_cov = (counts - 1.0).clamp(min=1.0)
@@ -149,9 +147,11 @@ def extract_foothold_candidates(
   else:
     h_min_t = h_min_t.view(m_count, 1)
 
-  # Eq. (20): Planar, approximately horizontal, and not recessed.
+  # Eq. (20): Planar, approximately horizontal, not recessed, and center ahead of forward_min_x.
+  center_forward_ok = mu_local_x >= (forward_min_x.view(-1, 1) - forward_eps)
   cand_valid = (
     has_enough
+    & center_forward_ok
     & (roughness < r_th)
     & (normal_1[..., 2].abs() > eta_th)
     & (mu[..., 2] > h_min_t)
@@ -216,9 +216,10 @@ class FootholdPlacementReward(ManagerTermBase):
     self.r_th: float = float(params.get("r_th", 0.015))
     self.eta_th: float = float(params.get("eta_th", 0.95))
     self.recess_margin: float = float(params.get("recess_margin", 0.55))
-    self.s_xz: float = float(params.get("s_xz", 0.05))
+    self.s_xz: float = float(params.get("s_xz", 0.03))
     self.min_cmd_speed: float = float(params.get("min_cmd_speed", 0.1))
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))
+    self.forward_margin_max: float = float(params.get("forward_margin_max", 0.20))
     self.forward_eps: float = float(params.get("forward_eps", 1e-4))
     self.contact_force_threshold: float = float(
       params.get("contact_force_threshold", 5.0)
@@ -476,7 +477,24 @@ class FootholdPlacementReward(ManagerTermBase):
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None
       vx_cmd = cmd[lo_env, 0].clamp(min=0.0)
-      forward_min_x = self.forward_gate_time_s * vx_cmd
+      # Stance-aware forward threshold: require candidate centers to advance past the
+      # stance foot (when in contact and ahead of the lifting foot) by a speed-scaled
+      # single-step margin capped at forward_margin_max.
+      other_foot = 1 - lo_foot
+      other_in_contact = in_contact[lo_env, other_foot]
+      stance_delta_xy = (
+        foot_pos_w[lo_env, other_foot, :2] - foot_pos_w[lo_env, lo_foot, :2]
+      )
+      x_stance_local = (
+        stance_delta_xy[:, 0] * fwd_xy[:, 0] + stance_delta_xy[:, 1] * fwd_xy[:, 1]
+      )
+      x_base = torch.where(
+        other_in_contact, x_stance_local.clamp(min=0.0), torch.zeros_like(x_stance_local)
+      )
+      step_margin = torch.clamp(
+        self.forward_gate_time_s * vx_cmd, max=self.forward_margin_max
+      )
+      forward_min_x = x_base + step_margin
       h_min = foot_pos_w[lo_env, lo_foot, 2] - self.recess_margin
 
       cand_pos, cand_valid = extract_foothold_candidates(

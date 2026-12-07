@@ -73,7 +73,8 @@ def test_recessed_gap_rejected_by_h_min() -> None:
 def test_command_conditioned_forward_gating() -> None:
   pts_local, pts_world = _make_grid(nx=15, ny=5)
   valid = torch.ones((1, 15, 5), dtype=torch.bool)
-  # Forward command implies 0.5 * v_x = 0.30 m -> filters out x < 0.30 (indices 0..7).
+  # Center-based gating at forward_min_x = 0.30 m: window index i has center 0.04*(i+3),
+  # so indices 0..4 (centers 0.12..0.28 m) are rejected and 5..8 (centers 0.32..0.44 m) pass.
   cand_pos, cand_valid = extract_foothold_candidates(
     points_local=pts_local,
     points_world=pts_world,
@@ -84,11 +85,9 @@ def test_command_conditioned_forward_gating() -> None:
   wx, wy = 15 - 7 + 1, 5 - 3 + 1
   valid_2d = cand_valid.view(wx, wy)
   pos_2d = cand_pos.view(wx, wy, 3)
-  # Partial windows straddling forward_min_x = 0.30 (indices 0..7) must be rejected;
-  # only the full 7x3 window strictly ahead of 0.30 (index 8: x in [0.32..0.56]) passes.
-  assert not valid_2d[:8].any()
-  assert valid_2d[8].all()
-  assert (pos_2d[valid_2d][..., 0] >= 0.30 + 0.12 - 1e-6).all()
+  assert not valid_2d[:5].any()
+  assert valid_2d[5:].all()
+  assert (pos_2d[valid_2d][..., 0] >= 0.30 - 1e-6).all()
 
 
 def test_touchdown_exponential_formula_matches_eq23() -> None:
@@ -99,8 +98,9 @@ def test_touchdown_exponential_formula_matches_eq23() -> None:
 
 def test_foothold_contact_filt_and_standing_gate() -> None:
   term = _make_mock_foothold_term(debug_vis=False)
-  assert term.s_xz == pytest.approx(0.05)
+  assert term.s_xz == pytest.approx(0.03)
   assert term.min_cmd_speed == pytest.approx(0.1)
+  assert term.forward_margin_max == pytest.approx(0.20)
   assert term.min_points_per_window == 21
   assert term.recess_margin == pytest.approx(0.55)
   assert term.forward_eps == pytest.approx(1e-4)
@@ -204,25 +204,33 @@ def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None
     min_points_per_window=4,
   )
 
-  # Reference two-pass unfold + einsum covariance.
+  # Reference two-pass unfold + einsum covariance with center-based forward gating.
   from cref_mjlab.mdp.foothold import _sym_eigh_3x3_smallest
 
-  gated = valid_mask & (pts_local[..., 0] >= (fwd_min_x.view(-1, 1, 1) - 1e-4))
   win_w = pts_world.unfold(1, wx_k, 1).unfold(2, wy_k, 1)
-  win_v = gated.unfold(1, wx_k, 1).unfold(2, wy_k, 1)
+  win_lx = pts_local[..., 0].unfold(1, wx_k, 1).unfold(2, wy_k, 1)
+  win_v = valid_mask.unfold(1, wx_k, 1).unfold(2, wy_k, 1)
   k_cnt = win_w.shape[1] * win_w.shape[2]
   pts = win_w.permute(0, 1, 2, 4, 5, 3).reshape(m_count, k_cnt, wx_k * wy_k, 3)
+  lx = win_lx.reshape(m_count, k_cnt, wx_k * wy_k)
   vm = win_v.reshape(m_count, k_cnt, wx_k * wy_k)
   counts = vm.sum(dim=-1)
   has_enough = counts >= 4
   vf = vm.float().unsqueeze(-1)
   mu = (pts * vf).sum(dim=-2) / counts.clamp(min=1).float().unsqueeze(-1)
+  mu_lx = (lx * vm.float()).sum(dim=-1) / counts.clamp(min=1).float()
   diff = (pts - mu.unsqueeze(-2)) * vf
   cov = torch.einsum("mkpi,mkpj->mkij", diff, diff) / (counts - 1).clamp(min=1).float().view(m_count, k_cnt, 1, 1)
   cov = 0.5 * (cov + cov.transpose(-1, -2))
   cov = torch.where(has_enough.view(m_count, k_cnt, 1, 1), cov, torch.eye(3).view(1, 1, 3, 3))
   lam1, n1 = _sym_eigh_3x3_smallest(cov)
-  ref_valid = has_enough & (torch.sqrt(lam1.clamp(min=0.0)) < 0.015) & (n1[..., 2].abs() > 0.95) & (mu[..., 2] > h_min.view(m_count, 1))
+  ref_valid = (
+    has_enough
+    & (mu_lx >= (fwd_min_x.view(m_count, 1) - 1e-4))
+    & (torch.sqrt(lam1.clamp(min=0.0)) < 0.015)
+    & (n1[..., 2].abs() > 0.95)
+    & (mu[..., 2] > h_min.view(m_count, 1))
+  )
   ref_pos = torch.where(ref_valid.unsqueeze(-1), mu, 0.0)
 
   assert torch.equal(cand_valid, ref_valid)
@@ -444,7 +452,7 @@ def test_forward_gating_float32_boundary_tolerance() -> None:
   valid = torch.ones((1, xs.numel(), ys.numel()), dtype=torch.bool)
 
   for test_pts in (pts, pts_jittered):
-    for fwd_min, expected_min_cx in ((0.20, 0.32), (0.40, 0.52)):
+    for fwd_min, expected_min_cx in ((0.20, 0.20), (0.40, 0.40)):
       cand_pos, cand_valid = extract_foothold_candidates(
         points_local=test_pts,
         points_world=test_pts,
@@ -456,15 +464,15 @@ def test_forward_gating_float32_boundary_tolerance() -> None:
       assert accepted_x.min().item() == pytest.approx(expected_min_cx, abs=1e-4)
       assert accepted_x.max().item() == pytest.approx(1.48, abs=1e-4)
 
-  # Confirm zero tolerance would have dropped the 0.20 m column (regression guard).
+  # Confirm zero tolerance drops the exact 0.20 m center under float32 jitter (regression guard).
   cand_pos_zero, cand_valid_zero = extract_foothold_candidates(
-    points_local=pts,
-    points_world=pts,
+    points_local=pts_jittered,
+    points_world=pts_jittered,
     valid_mask=valid,
     forward_min_x=torch.tensor([0.20], dtype=torch.float32),
     forward_eps=0.0,
   )
-  assert cand_pos_zero[cand_valid_zero][..., 0].min().item() == pytest.approx(0.36, abs=1e-4)
+  assert cand_pos_zero[cand_valid_zero][..., 0].min().item() == pytest.approx(0.24, abs=1e-4)
 
 
 def test_large_gap_far_landing_visibility_and_fcqr_near_foot_unchanged() -> None:
@@ -557,6 +565,108 @@ def test_play_env_cfg_enables_foothold_debug_vis() -> None:
   assert foot_pc_cfg.pattern.size == (1.68, 0.24)
   assert foot_pc_cfg.pattern.offset == (0.76, 0.0)
   assert foot_pc_cfg.pattern.z_offset == pytest.approx(1.5)
+
+
+def test_stance_aware_gating_on_stairs_gap_takeoff_and_flight() -> None:
+  """Verify stance-aware center gating across stairs (both-on-k & alternating), gap takeoff, and flight."""
+  res = 0.04
+  xs = torch.arange(-0.84, 0.84 + res * 0.5, res, dtype=torch.float32) + 0.76  # [-0.08..1.60], 43
+  ys = torch.arange(-0.12, 0.12 + res * 0.5, res, dtype=torch.float32)  # [-0.12..0.12], 7
+  gx, gy = torch.meshgrid(xs, ys, indexing="xy")
+  offsets = torch.stack([gx.flatten(), gy.flatten(), torch.zeros(gx.numel())], dim=-1)
+  n_rays = gx.numel()
+
+  def _run_liftoff(
+    left_pos: tuple[float, float, float],
+    right_pos: tuple[float, float, float],
+    z_fn,
+    vx_cmd: float,
+    other_in_contact: bool = True,
+  ) -> torch.Tensor:
+    mock_ray = SimpleNamespace(_local_offsets=offsets, num_rays_per_frame=n_rays)
+    site_pos = torch.tensor([[list(left_pos), list(right_pos)]], dtype=torch.float32)
+    mock_robot = SimpleNamespace(
+      find_sites=lambda names, preserve_order=True: ([0, 1], list(names)),
+      data=SimpleNamespace(site_pos_w=site_pos),
+    )
+    init_env = SimpleNamespace(
+      num_envs=1, device="cpu", scene={"robot": mock_robot, "foot_pointcloud": mock_ray}
+    )
+    term = FootholdPlacementReward(SimpleNamespace(params={"debug_vis": False}), init_env)  # type: ignore[arg-type]
+
+    # Build world hits for left foot (lifting) and right foot (stance).
+    left_wx = offsets[:, 0] + left_pos[0]
+    left_wy = offsets[:, 1] + left_pos[1]
+    left_wz = z_fn(left_wx)
+    left_hits = torch.stack([left_wx, left_wy, left_wz], dim=-1)
+    right_wx = offsets[:, 0] + right_pos[0]
+    right_wy = offsets[:, 1] + right_pos[1]
+    right_wz = z_fn(right_wx)
+    right_hits = torch.stack([right_wx, right_wy, right_wz], dim=-1)
+    hits = torch.cat([left_hits, right_hits], dim=0).unsqueeze(0)
+
+    planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]])
+    right_fz = -200.0 if other_in_contact else 0.0
+    left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, right_fz]]])
+    cmd = torch.tensor([[vx_cmd, 0.0, 0.0]])
+    env = SimpleNamespace(
+      scene={
+        "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=planted)),
+        "foot_pointcloud": SimpleNamespace(
+          data=SimpleNamespace(
+            hit_pos_w=hits,
+            distances=torch.ones(1, 2 * n_rays),
+            frame_pos_w=site_pos,
+            frame_quat_w=torch.tensor([[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]]),
+          )
+        ),
+      },
+      command_manager=SimpleNamespace(get_command=lambda name: cmd),
+    )
+    # 1 planted step -> 2 air steps to pass 2-step OR contact_filt and trigger liftoff.
+    term(env)  # type: ignore[arg-type]
+    env.scene["feet_ground_contact"].data.force = left_air
+    term(env)  # type: ignore[arg-type]
+    term(env)  # type: ignore[arg-type]
+    valid = term._cand_valid[0, 0]
+    return term._cand_pos_w[0, 0][valid]
+
+  # 30 cm stair treads with 20 cm risers: Step k centered at x = 0.30 * k (spanning [0.30*k - 0.15, 0.30*k + 0.15]).
+  def stair_z(wx: torch.Tensor) -> torch.Tensor:
+    step_idx = torch.floor((wx + 0.15) / 0.30)
+    return 0.20 * step_idx
+
+  # Case 1: Both feet centered on Step 0 (x=0.0). At all obstacle speeds 0.4..1.0 m/s,
+  # Step 0 must be excluded and Step 1 (x=0.30, z=0.20) must ALWAYS have valid candidates.
+  for vx in (0.4, 0.6, 0.8, 1.0):
+    cands = _run_liftoff((0.0, 0.12, 0.0), (0.0, -0.12, 0.0), stair_z, vx_cmd=vx)
+    assert cands.shape[0] > 0
+    assert not bool((cands[:, 0] < 0.15).any()), f"Step k leaked at vx={vx}"
+    step1_mask = (cands[:, 0] > 0.15) & (cands[:, 0] < 0.45) & (torch.abs(cands[:, 2] - 0.20) < 1e-4)
+    assert bool(step1_mask.any()), f"Step k+1 skipped at vx={vx}"
+
+  # Case 2: Alternating stride — lifting foot on Step -1 (x=-0.30, z=-0.20), stance foot on Step 0 (x=0.0, z=0.0).
+  # At all obstacle speeds 0.4..1.0 m/s, Step 0 (x=0.0) must be EXCLUDED and Step 1 (x=0.30, z=0.20) SELECTED.
+  for vx in (0.4, 0.6, 0.8, 1.0):
+    cands = _run_liftoff((-0.30, 0.12, -0.20), (0.0, -0.12, 0.0), stair_z, vx_cmd=vx)
+    assert cands.shape[0] > 0
+    step0_mask = (cands[:, 0] > -0.15) & (cands[:, 0] < 0.15)
+    assert not bool(step0_mask.any()), f"Stance Step k leaked during alternating stride at vx={vx}"
+    step1_mask = (cands[:, 0] > 0.15) & (cands[:, 0] < 0.45) & (torch.abs(cands[:, 2] - 0.20) < 1e-4)
+    assert bool(step1_mask.any()), f"Step k+1 missing during alternating stride at vx={vx}"
+
+  # Case 3: Gap takeoff setup step — stance foot at x=0.25, 0.75 m gap in [0.60, 1.35] m, vx=1.0 m/s.
+  # Both a pre-gap setup foothold near x=0.48 and far-side landings (x > 1.35) must remain valid.
+  def gap_z(wx: torch.Tensor) -> torch.Tensor:
+    return torch.where((wx > 0.60) & (wx < 1.35), torch.full_like(wx, -1.5), torch.zeros_like(wx))
+
+  cands_gap = _run_liftoff((0.0, 0.12, 0.0), (0.25, -0.12, 0.0), gap_z, vx_cmd=1.0)
+  assert bool(((cands_gap[:, 0] >= 0.45) & (cands_gap[:, 0] <= 0.50)).any()), "Gap takeoff setup step missing"
+  assert bool((cands_gap[:, 0] > 1.35).any()), "Far-side gap landing missing"
+
+  # Case 4: Flight fallback — other foot ahead at x=0.30 but NOT in contact -> x_base falls back to 0.0.
+  cands_flight = _run_liftoff((0.0, 0.12, 0.0), (0.30, -0.12, 0.0), lambda wx: torch.zeros_like(wx), vx_cmd=0.6, other_in_contact=False)
+  assert cands_flight[:, 0].min().item() == pytest.approx(0.20, abs=1e-4)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")

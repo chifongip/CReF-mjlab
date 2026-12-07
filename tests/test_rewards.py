@@ -377,8 +377,10 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["feet_air_time"].weight == pytest.approx(-8.0)
   assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.9)
   assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
-  assert cfg.rewards["foothold_placement"].weight == pytest.approx(3.0)
-  assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.05)
+  assert cfg.rewards["foothold_placement"].weight == pytest.approx(6.0)
+  assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.03)
+  assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.20)
+  assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
   assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params
   assert cfg.rewards["feet_swing_clearance"].params["min_progress_speed"] == pytest.approx(0.2)

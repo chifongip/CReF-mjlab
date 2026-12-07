@@ -268,7 +268,7 @@ def make_g1_cref_env_cfg(
       weight=0.8,
       params={"sensor_name": "feet_ground_contact"},
     ),
-    "lin_vel_z": RewardTermCfg(func=lin_vel_z_l2, weight=-1.0),
+    "lin_vel_z": RewardTermCfg(func=lin_vel_z_l2, weight=-0.4),
     "ang_vel_xy": RewardTermCfg(func=ang_vel_xy_l2, weight=-0.05),
     "torso_ang_vel_xy": RewardTermCfg(func=torso_ang_vel_xy_l2, weight=-0.2),
     "joint_vel": RewardTermCfg(
@@ -334,14 +334,15 @@ def make_g1_cref_env_cfg(
   else:
     rewards["foothold_placement"] = RewardTermCfg(
       func=FootholdPlacementReward,
-      weight=3.0,
+      weight=6.0,
       params={
         "ray_sensor_name": "foot_pointcloud",
         "contact_sensor_name": "feet_ground_contact",
         "command_name": "twist",
         "recess_margin": 0.55,
-        "s_xz": 0.05,
+        "s_xz": 0.03,
         "min_cmd_speed": 0.1,
+        "forward_margin_max": 0.20,
         "min_points_per_window": 21,
         "debug_vis": False,
       },

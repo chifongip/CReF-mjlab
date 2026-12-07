@@ -32,6 +32,11 @@ Auditing the post-refinement obstacle-training setup exposed six structural conf
 - **Air-time ceiling blocking gap strides**: Capping `feet_air_time` at `max_air_time_s = 0.6 s` penalized the `0.75–0.9 s` swing required to cross `0.75 m` gaps at `0.4–0.7 m/s`; raised the deadband ceiling to `0.9 s`.
 - **Stance-relative clearance ceiling below stair risers**: Measuring `feet_swing_clearance` against `z_stance` with a `10 cm` cap gave zero gradient to lift above `20 cm` risers or `40 cm` platforms, and cutting off at `0.5 s` conflicted with gap swings. Reworked to measure sole clearance above the highest terrain point under/ahead of the foot (`foot_pointcloud` window `x ∈ [-0.08, 0.20] m`), replacing the air-time cap with a progress-speed guard (`max(v_fwd, v_up) >= 0.2 m/s`) that still rejects stationary one-leg hovering.
 
+### Foothold Gating & Stair-Gait Refinement (`2026-12-04_22-31-58_full`, `model_19999.pt`)
+Full 20k-iteration training unlocked traversal across all four obstacle columns (`platform: 7.36`, `stairs_up: 6.08`, `stairs_down: 6.00`, `gap: 5.92`, `Policy/mean_std = 0.184`), but playback and TensorBoard diagnostics exposed two remaining defects:
+- **Ray-level forward gating skipping Step `k+1` & step-to stair gait**: Applying `local_x >= 0.5 * v_x_cmd` to individual rays *before* forming `24 cm` (`7 × 3`) windows shifted the minimum candidate center by `+0.12 m`, wiping out Step `k+1` (`[+0.15, +0.45] m`) whenever both feet were on Step `k` and `v_x_cmd > 0.42 m/s`, while leaking Step `k` during alternating strides at `v_x_cmd ≈ 0.4 m/s`. Switched `extract_foothold_candidates` to **window-center** gating (`mu_local_x >= forward_min_x - forward_eps`) and made `forward_min_x` **stance-aware** (`max(0, x_stance_local) + min(0.5 * v_x_cmd, 0.20)`), so Step `k+1` is always selected from both-feet-on-Step-`k` and Step `k` is always excluded during alternating strides while preserving gap/platform takeoff setup steps.
+- **Weak foothold signal (`+0.055/s`, `< 1%` of positive reward) vs. `lin_vel_z` (`-0.066/s`)**: Sharpened `foothold_placement` (`s_xz: 0.05 → 0.03 m`, `weight: 3.0 → 6.0`) to strengthen edge-avoidance centering, and relaxed `lin_vel_z` (`-1.0 → -0.4`) so continuous step-over-step stair climbing is not penalized 4× harder than slower step-to crawling.
+
 ---
 
 ## 2. Hyperparameter Summary (Paper Table I vs. G1-Calibrated Setup)
@@ -42,7 +47,8 @@ Implemented in [rewards.py](../src/cref_mjlab/mdp/rewards.py), [commands.py](../
 | :--- | :---: | :---: | :--- | :--- |
 | `ang_vel_tracking` | `1.5` | **`1.5`** (`2.5` flat) | Restored to Paper | Tile-axis heading removes oblique/turning circling on obstacle tasks; flat omni-heading diagnostic retains `2.5`. |
 | `feet_air_time` | `-2.5`, `(0.5 - T_air)` | **`-8.0`**, `[0.5 - T_air]_+ + 0.5 [T_air - 0.9]_+` | Weight + Deadband Adaptation | Preserves shuffling prevention (`< 0.5 s`) and zero flamingo bonus while raising the overshoot ceiling to `0.9 s` so long gap/platform strides are not penalized. |
-| `foothold_placement` | `2.0` (`s_xz` unspec.) | **`3.0`** (**`s_xz = 0.05 m`** kept) | Weight Adaptation | Preserves $w_{\text{fh}} = 3.0 < 0.45\,|w_{\text{air}}| = 3.6$ and `s_xz = 0.05 m` (already achieving `1.7–2.1 cm` median foothold error in forward walking). |
+| `foothold_placement` | `2.0` (`s_xz` unspec.) | **`6.0`**, **`s_xz = 0.03 m`**, center + stance-aware gating (`forward_margin_max = 0.20 m`) | Weight + Gating Adaptation | Lifts sparse touchdown signal above `<1%` of reward (`0.055/s` at `w=3.0`), sharpens edge-centering gradient, and fixes `+0.12 m` Step `k+1` skipping and Step `k` step-to leaking across all terrains. |
+| `lin_vel_z` | `-1.0` | **`-0.4`** | Weight Adaptation | Cuts quadratic vertical-velocity penalty (`-0.066/s`, `#2` penalty in 20k log) so continuous step-over-step stair climbing is not penalized 4× harder than slower step-to crawling. |
 | `feet_swing_clearance` | *(Not in Table I)* | **`+0.5`** (`h_target = 0.10 m`, terrain-relative `x ∈ [-0.08, 0.20] m`, `v_prog >= 0.2 m/s`) | G1 Dense Addition | Non-negative single-support clearance above the terrain under/ahead of the swing foot; progress guard blocks hovering without cutting off long gap swings. |
 | `foot_impact_acc` | `-0.5` (`a_0` unspec.) | **`-0.5`**, **`a_0 = 75.0 m/s²`** | Unspecified Threshold | Accounts for `50 Hz` finite-difference scaling (`≈ 1.5 m/s` touchdown) so step-downs and gap landings are not over-penalized. |
 | `foot_impact_vel` | `-1.5` (`v_0` unspec.) | **`-1.5`**, **`v_0 = 1.0 m/s`** | Unspecified Threshold | Permits normal `20–40 cm` step-down landing speeds while still penalizing heavy stomping. |
@@ -53,8 +59,8 @@ Implemented in [rewards.py](../src/cref_mjlab/mdp/rewards.py), [commands.py](../
 | Terrain command & spawn | *(Unspecified)* | **`lin_vel_x = (0.4, 1.0)`**, tile-axis heading `±15°`, `0.6 m` back-offset spawn | Unspecified Setting | Eliminates low-speed stalling, oblique `1.41×` corner gaps, mid-turn obstacle arrivals, and `0.4 m` standing-start run-ups. |
 
 ### Unchanged Terms (Preserved Verbatim)
-- `lin_vel_tracking = 2.5`, `orientation = 1.0`, `torso_orientation = 1.0`, `feet_contact = 1.5` (`window_s = 0.20 s`, 2-step OR `contact_filt`), `feet_y_distance = 0.1`, `base_height = 0.8` (`0.75 m`), `lin_vel_z = -1.0`, `ang_vel_xy = -0.05`, `torso_ang_vel_xy = -0.2`, `action_rate = -0.01`, `action_smoothness = -0.01`, `foot_slip = -0.2`, `dof_pos_limits = -10.0`, `dof_vel_limits = -0.6`, `stumble = -10.0`.
-- Foothold extraction parameters: `window_x_steps = 7`, `window_y_steps = 3`, `min_points_per_window = 21`, `r_th = 0.015`, `eta_th = 0.95`, `recess_margin = 0.55`, `forward_eps = 1e-4`, `s_xz = 0.05`, `min_cmd_speed = 0.1` (`v_x_cmd >= 0.1`).
+- `lin_vel_tracking = 2.5`, `orientation = 1.0`, `torso_orientation = 1.0`, `feet_contact = 1.5` (`window_s = 0.20 s`, 2-step OR `contact_filt`), `feet_y_distance = 0.1`, `base_height = 0.8` (`0.75 m`), `ang_vel_xy = -0.05`, `torso_ang_vel_xy = -0.2`, `action_rate = -0.01`, `action_smoothness = -0.01`, `foot_slip = -0.2`, `dof_pos_limits = -10.0`, `dof_vel_limits = -0.6`, `stumble = -10.0`.
+- Foothold extraction parameters: `window_x_steps = 7`, `window_y_steps = 3`, `min_points_per_window = 21`, `r_th = 0.015`, `eta_th = 0.95`, `recess_margin = 0.55`, `forward_eps = 1e-4`, `min_cmd_speed = 0.1` (`v_x_cmd >= 0.1`).
 
 ---
 
