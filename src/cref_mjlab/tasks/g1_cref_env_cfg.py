@@ -240,10 +240,7 @@ def make_g1_cref_env_cfg(
     ),
     "ang_vel_tracking": RewardTermCfg(
       func=ang_vel_tracking_exp,
-      # Paper Table I weight (1.5) on obstacle terrain, where tile-axis heading removes
-      # the oblique/turning approach behind the former circling bias; the omni-heading
-      # flat diagnostic keeps the G1-calibrated 2.5.
-      weight=2.5 if flat_only else 1.5,
+      weight=2.5,
       params={"command_name": "twist", "sigma_omega": 0.25},
     ),
     "orientation": RewardTermCfg(func=orientation_exp, weight=1.0),
@@ -349,13 +346,13 @@ def make_g1_cref_env_cfg(
   else:
     rewards["foothold_placement"] = RewardTermCfg(
       func=FootholdPlacementReward,
-      weight=6.0,
+      weight=3.0,
       params={
         "ray_sensor_name": "foot_pointcloud",
         "contact_sensor_name": "feet_ground_contact",
         "command_name": "twist",
         "recess_margin": 0.55,
-        "s_xz": 0.03,
+        "s_xz": 0.05,
         "min_cmd_speed": 0.1,
         "forward_margin_max": 0.20,
         "min_points_per_window": 21,

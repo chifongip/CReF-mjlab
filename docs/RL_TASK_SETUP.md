@@ -105,13 +105,13 @@ Obstacle tasks (`CReF-G1-Full`, ablations, `CReF-G1-FCQR`) use `CReFTerrainVeloc
 | :--- | :--- | :--- | :--- |
 | `lin_vel_x` range | `(0.4, 1.0) m/s` | `(0.0, 1.0) m/s` | Forward-only moving range (matching front-facing depth FOV); `0.4 m/s` floor prevents low-speed stalling |
 | `lin_vel_y` range | `(0.0, 0.0) m/s` | `(0.0, 0.0) m/s` | Disabled lateral command (locked inert in Viser GUI; lateral drift still penalized by `lin_vel_tracking`) |
-| `ang_vel_z` range | `(-0.5, 0.5) rad/s` | `(-0.5, 0.5) rad/s` | Yaw rate clamp for heading control |
+| `ang_vel_z` range | `(-1.0, 1.0) rad/s` | `(-0.5, 0.5) rad/s` | Yaw rate clamp for heading control (wider `±1.0 rad/s` on obstacles ensures `90°–180°` wrong-heading avoidance drops `ang_vel_tracking` to `~1.8%`) |
 | `heading` / `heading_jitter_rad` | Episode spawn yaw (`axis ± 15°`), mid-episode `axis ± 15°` | `(-pi, pi) rad` | Locked to spawn yaw on reset (no initial turning arc); stays within `±15°` of the episode tile axis on resamples |
 | `resampling_time_range` | `(4.0, 8.0) s` | `(4.0, 8.0) s` | Resampled within episodes |
 | `rel_standing_envs` | `0.1` | `0.1` | 10% zero-velocity standing environments |
 | `rel_heading_envs` | `1.0` | `1.0` | 100% of moving environments track a closed-loop target heading |
 | `rel_forward_envs` | `0.0` | `0.0` | Disabled so MJLab does not turn off heading lock on forward envs |
-| `heading_command` | `True` | `True` | Closed-loop heading control (`heading_control_stiffness = 0.5`) |
+| `heading_command` | `True` | `True` | Closed-loop heading control (`heading_control_stiffness = 1.0` on obstacles, `0.5` on flat) |
 
 ---
 
@@ -122,13 +122,13 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 | Term Name | Expression / Implementation | Weight | Key Constants / Notes |
 | :--- | :--- | :---: | :--- |
 | `lin_vel_tracking` | $\exp(-(\mathbb{I}_s \|e_v\|_1 + (1-\mathbb{I}_s)\|e_v\|_2^2)/\sigma_v)$ | `2.5` | $\sigma_v = 0.25$, $v_s = 0.2\text{ m/s}$ |
-| `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `1.5` (`2.5` flat) | $\sigma_\omega = 0.25$; restored to paper Table I (`1.5`) on obstacle tasks once tile-axis heading removed the oblique circling bias |
+| `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `2.5` | $\sigma_\omega = 0.25$; matches `lin_vel_tracking = 2.5` to prevent sharp-turn flat-pad obstacle avoidance |
 | `orientation` | $\exp(-10 \|r_{xy}^{\text{grav}}\|_2)$ | `1.0` | Pelvis projected gravity XY norm |
 | `torso_orientation` | $\exp(-(\|r_{xy}^{\text{grav, torso}}\|_2^2 + q_{\text{waist\_yaw}}^2)/0.05)$ | `1.0` | G1 `torso_link` uprightness + `waist_yaw_joint` alignment (from `RPL-mjlab`) |
 | `feet_contact` | $\mathbb{I}_{\text{stand}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | $u_s = 0.1\text{ m/s}$, 10-step (`0.2 s`) single-foot history with 2-step OR `contact_filt` on `|F_z| > 1 N` |
 | `feet_swing_clearance` | $\mathbb{I}_{\text{moving}}\mathbb{I}_{\text{single}}\mathbb{I}(\max(v_{\text{fwd}}, v_{\text{up}}) \ge 0.2)\operatorname{clamp}(z^{\text{sole}} - \max_k z_k^{\text{terr}}, 0, h)/h$ | `0.5` | G1 terrain-relative single-support clearance (`FeetSwingClearanceReward`) over `foot_pointcloud` rays `x ∈ [-0.08, 0.20] m`, `h = 0.10 m`, `min_progress_speed = 0.2 m/s`, 2-step OR `contact_filt` on `|F_z| > 1 N` |
 | `feet_y_distance` | $\exp(-10 \|d_y^{\text{feet}} - 0.24\|)$ | `0.1` | Yaw-invariant lateral ankle separation |
-| `foothold_placement` | $\sum_f I_{\text{td}}^f \exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `6.0` | G1-calibrated weight (`s_xz = 0.03 m`, center-based stance-aware forward gating); replaced by `foothold_fcqr` (`-2.0`, `foot_radius = 0.12 m`) in `CReF-G1-FCQR` |
+| `foothold_placement` | $\sum_f I_{\text{td}}^f \exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `3.0` | G1-calibrated weight (`s_xz = 0.05 m`, preserves $w_{\text{fh}} < 0.45\,|w_{\text{air}}| = 3.6$, center-based stance-aware forward gating); replaced by `foothold_fcqr` (`-2.0`, `foot_radius = 0.12 m`) in `CReF-G1-FCQR` |
 | `base_height` | $\exp(-10 \|(z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.75\|)$ (Eq. 5) | `0.8` | Support threshold $|F_z^f| > 1\text{ N}$; zero-contact fallback $\min(z^f)$ |
 | `lin_vel_z` | $v_z^2$ | `-0.4` | Base vertical velocity (relaxed from `-1.0` for continuous step-over-step stair climbing) |
 | `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | Pelvis roll/pitch angular velocity |
@@ -150,7 +150,7 @@ All **21 terms** from Table I of the paper (with G1-native geometry targets `TAR
 - Forward gating (center-based & stance-aware): `mu_local_x >= x_base + min(0.5 * max(v_x_cmd, 0), 0.20) - 1e-4`, where `x_base = max(0, x_stance_local)` when the opposite foot is in contact (else `0.0`), `forward_gate_time_s = 0.5 s`, `forward_margin_max = 0.20 m`, and `forward_eps = 1e-4 m` absorbs `float32` grid/rotation rounding at exact `4 cm` multiples. Gating on the window center after full-window extraction removes the `+0.12 m` half-window shift that previously skipped Step `k+1` at `v_x_cmd > 0.42 m/s`, while stance-awareness prevents same-step (`Step k`) candidates during alternating stair strides.
 - Candidate windows: `7 × 3` grid cells (`24 cm × 8 cm` center-to-center span at `4 cm` stride), `min_points_per_window = 21` (requires full valid `7 × 3` windows so partial boundary slivers straddling missing rays are rejected).
 - Acceptance thresholds (Eq. 20): roughness `r_th = 0.015 m`, horizontality `eta_th = 0.95`, non-recessed `h_min = z_foot_liftoff - 0.55 m` (`recess_margin = 0.55 m`, accommodating `0.40–0.46 m` hard/OOD descents with 2-step liftoff vertical rise while rejecting `-0.60 m` 3-step plunges and `-1.50 m` gap pits).
-- Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** using 2-step OR `contact_filt` (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.03 m` and forward-command gate `v_x_cmd >= 0.1 m/s` (`min_cmd_speed = 0.1`, preventing standing, pure in-place turns, and lateral/backward commands from farming forward candidates at `forward_min_x = 0`).
+- Closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), refreshed **only at liftoff** using 2-step OR `contact_filt` (`contact_force_threshold = 5.0 N`), evaluated at touchdown with `s_xz = 0.05 m` and forward-command gate `v_x_cmd >= 0.1 m/s` (`min_cmd_speed = 0.1`, preventing standing, pure in-place turns, and lateral/backward commands from farming forward candidates at `forward_min_x = 0`).
 - Playback debug visualization (`debug_vis`): disabled during training (`False`), enabled in `play=True` (`True`, toggleable via Viser's `Debug Viz -> foothold_placement` checkbox); renders spheres only for all current valid liftoff candidates (yellow, larger in swing and muted in stance, with no live swing target preview) together with the last `10` completed touchdowns across both feet (`vis_history_len = 10`), showing each selected candidate at touchdown (green sphere) and actual foot placement at touchdown (cyan sphere for left foot, orange sphere for right foot).
 
 ---

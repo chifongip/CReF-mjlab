@@ -186,13 +186,13 @@ def make_cref_terrain_command_cfg() -> CReFTerrainVelocityCommandCfg:
     rel_heading_envs=1.0,
     rel_forward_envs=0.0,
     heading_command=True,
-    heading_control_stiffness=0.5,
+    heading_control_stiffness=1.0,
     heading_jitter_rad=math.radians(15.0),
     debug_vis=True,
     ranges=UniformVelocityCommandCfg.Ranges(
       lin_vel_x=(0.4, 1.0),
       lin_vel_y=(0.0, 0.0),
-      ang_vel_z=(-0.5, 0.5),
+      ang_vel_z=(-1.0, 1.0),
       heading=(-math.pi, math.pi),
     ),
   )
