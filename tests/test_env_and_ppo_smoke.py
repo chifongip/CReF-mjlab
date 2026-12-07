@@ -143,3 +143,34 @@ def test_end_to_end_cref_ppo_smoke_and_checkpoint(tmp_path: Path) -> None:
     check=True,
   )
   assert gate_png.exists() and gate_png.stat().st_size > 0
+
+
+def test_training_depth_clip_planes_parity() -> None:
+  """Tightened training clip planes (zfar=3.05 m) match default normalized depth exactly."""
+  device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+  play_cfg = load_env_cfg("CReF-G1-Flat", play=True)
+  assert play_cfg.scene.spec_fn is None
+
+  clipped_cfg = load_env_cfg("CReF-G1-Flat", play=False)
+  assert clipped_cfg.scene.spec_fn is not None
+  clipped_cfg.scene.num_envs = 2
+
+  unclipped_cfg = load_env_cfg("CReF-G1-Flat", play=False)
+  unclipped_cfg.scene.spec_fn = None
+  unclipped_cfg.scene.num_envs = 2
+
+  env_clipped = ManagerBasedRlEnv(cfg=clipped_cfg, device=device)
+  env_unclipped = ManagerBasedRlEnv(cfg=unclipped_cfg, device=device)
+  try:
+    rc = env_clipped.sim._sensor_context.render_context
+    assert rc is not None
+    assert abs(float(rc.znear) - 0.05) < 1e-6
+    assert abs(float(rc.zfar) - 3.05) < 1e-6
+
+    obs_clipped, _ = env_clipped.reset(seed=42)
+    obs_unclipped, _ = env_unclipped.reset(seed=42)
+    torch.testing.assert_close(obs_clipped["depth"], obs_unclipped["depth"], atol=1e-5, rtol=1e-5)
+  finally:
+    env_clipped.close()
+    env_unclipped.close()

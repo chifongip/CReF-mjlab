@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import mujoco
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.envs.mdp import dr
@@ -69,6 +70,20 @@ from cref_mjlab.sensors import (
   make_front_depth_camera_cfg,
 )
 from cref_mjlab.terrains import make_cref_train_terrain_cfg
+
+
+def _configure_training_depth_clip_planes(spec: mujoco.MjSpec) -> None:
+  """Tighten RenderContext zfar to 3.05 m (matching d_max=3.0 m) for faster BVH ray early-out.
+
+  MuJoCo computes ``rc.zfar = spec.visual.map.zfar * spec.stat.extent``; the default
+  132 m terrain extent yields ``zfar ≈ 6601 m``, causing sky/horizon rays to traverse the
+  entire multi-tile BVH before being clipped to ``d_max = 3.0 m``. Offscreen video
+  rendering overrides ``stat.extent`` to ~10 m (~30.5 m far plane), and play mode omits
+  this hook so interactive Viser viewing keeps MuJoCo's default far clip.
+  """
+  spec.stat.extent = 1.0
+  spec.visual.map.znear = 0.05
+  spec.visual.map.zfar = 3.05
 
 
 def make_g1_cref_env_cfg(
@@ -458,6 +473,7 @@ def make_g1_cref_env_cfg(
       entities={"robot": make_g1_cfg()},
       terrain=terrain_cfg,
       sensors=sensors,
+      spec_fn=None if play else _configure_training_depth_clip_planes,
     ),
     observations=observations,
     actions={"lower_body_pos": G1LowerBodyPdActionCfg(entity_name="robot")},

@@ -41,6 +41,7 @@ Primary configuration sources:
 | `nccdmax` | `4` | MuJoCo-Warp max convex collision contacts per world |
 | `contact_sensor_maxmatch` | `64` | MuJoCo-Warp contact match buffer |
 | `ccd_iterations` | `50` | MuJoCo convex collision iterations |
+| Training depth clip (`spec_fn`) | `znear = 0.05 m`, `zfar = 3.05 m` | Applied when `play=False` (`stat.extent = 1.0`) so `RenderContext.zfar = 3.05 m` matches `d_max = 3.0 m` for faster BVH ray early-out; omitted in `play=True` |
 | `scale_rewards_by_dt` | `True` | Standard MJLab reward integration (`r * step_dt`) |
 
 ---
