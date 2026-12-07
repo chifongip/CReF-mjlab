@@ -2,7 +2,10 @@
 
 Reproduction of **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoid Locomotion** (`docs/2603.29452v1.pdf`) on the **Unitree G1** using local **MJLab** (`../mjlab`, MuJoCo-Warp, `rsl-rl-lib==5.5.2`) and `uv`.
 
-See [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the paper-to-code mapping and [docs/RL_TASK_SETUP.md](docs/RL_TASK_SETUP.md) for the complete RL task configuration summary (observations, actions, rewards, terrains, curriculums, domain randomization, and terminations).
+## Documentation
+
+- [docs/RL_TASK_SETUP.md](docs/RL_TASK_SETUP.md): Paper-to-code specification (architecture, observations, actions, rewards, foothold placement, terrains, DR, PPO, and sim2sim).
+- [docs/G1_GAIT_HYPERPARAMETERS.md](docs/G1_GAIT_HYPERPARAMETERS.md): Unitree G1 reward/command adaptations, stability bounds, empirical tuning log, and validation criteria.
 
 ## Setup (`uv`)
 
@@ -23,7 +26,7 @@ Registered tasks:
 - `CReF-G1-NoGRF` (Ablation: matched-depth/width residual MLP)
 - `CReF-G1-NoHighwayGate` (Ablation: decode directly from GRU feature)
 - `CReF-G1-FCQR` (Foothold reward replaced with BeamDojo-style FCQR baseline)
-- `CReF-G1-Flat` (Flat-plane-only diagnostic task with full CReF model and Table I rewards)
+- `CReF-G1-Flat` (Flat-plane-only gait diagnostic task with full CReF model and G1-calibrated rewards)
 
 ## Local Smoke Tests & Benchmarks
 
