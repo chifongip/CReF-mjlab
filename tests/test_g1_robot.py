@@ -47,7 +47,9 @@ def test_g1_urdf_sha256_and_spec_kinematics() -> None:
   rel_height = data.xpos[p_id, 2] - 0.5 * (data.xpos[l_id, 2] + data.xpos[r_id, 2])
   feet_y = abs(data.xpos[l_id, 1] - data.xpos[r_id, 1])
 
-  assert rel_height == pytest.approx(TARGET_BASE_HEIGHT, abs=0.01)
+  # Standing pose sits ~0.75 m above ankle (near straight-leg 0.757 m); locomotion target is 0.70 m.
+  assert rel_height == pytest.approx(0.75, abs=0.01)
+  assert TARGET_BASE_HEIGHT == pytest.approx(0.70)
   assert feet_y == pytest.approx(TARGET_FEET_Y_DISTANCE, abs=0.01)
 
   # Check foot center sites & all 7 named foot capsule collision geoms per side.

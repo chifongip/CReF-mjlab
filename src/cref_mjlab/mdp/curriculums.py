@@ -22,15 +22,17 @@ def cref_terrain_levels_vel(
   asset_cfg: SceneEntityCfg = _DEFAULT_ROBOT,
   promotion_fraction: float = 0.8,
   demotion_fraction: float = 0.5,
-  max_promotion_distance: float = 3.0,
+  max_promotion_distance: float = 4.2,
   max_demotion_distance: float = 2.0,
   min_commanded_distance: float = 1.0,
 ) -> dict[str, torch.Tensor]:
-  """Promote or demote terrain difficulty with tile-aware distance caps.
+  """Promote or demote terrain difficulty with fall-free gating and tile-aware distance caps.
 
-  Matches RPL-mjlab's reachable promotion threshold (~2.5-3.0 m on 8 m tiles) and
-  caps the demotion threshold so robots crossing an obstacle tile over a 20 s
-  episode are never demoted for having walked less than ``0.5 * commanded_distance``.
+  Requires non-fall termination (time_out or out_of_terrain_bounds) for promotion so
+  gravity-assisted tumbling down stairs cannot inflate curriculum levels. Uses a 4.2 m
+  promotion cap (2.6 m past the 1.6 m flat run-up on 8 m concentric tiles) so robots
+  must traverse the raised platform step-down, cross into the second gap, and climb/descend
+  most of the staircase before advancing.
   """
   asset: Entity = env.scene[asset_cfg.name]
   terrain = env.scene.terrain
@@ -51,10 +53,13 @@ def cref_terrain_levels_vel(
     command_term.commanded_displacement_w[env_ids], dim=1
   ) + torch.norm(command_term.command[env_ids, :2], dim=1) * time_left.clamp(min=0.0)
 
+  fallen = env.termination_manager.terminated[env_ids]
   promote_thresh = torch.clamp(
     commanded_distance * promotion_fraction, max=max_promotion_distance
   )
-  move_up = (distance > promote_thresh) & (commanded_distance >= min_commanded_distance)
+  move_up = (
+    (distance > promote_thresh) & (commanded_distance >= min_commanded_distance) & ~fallen
+  )
 
   demote_thresh = torch.clamp(
     commanded_distance * demotion_fraction, max=max_demotion_distance
@@ -67,15 +72,17 @@ def cref_terrain_levels_vel(
 
   terrain.update_env_origins(env_ids, move_up, move_down)
 
+  terrain_origins = terrain.terrain_origins
+  assert terrain_origins is not None
+  max_level_idx = terrain_origins.shape[0] - 1
   levels = terrain.terrain_levels.float()
   result: dict[str, torch.Tensor] = {
     "mean": torch.mean(levels),
     "max": torch.max(levels),
+    "max_level_frac": torch.mean((terrain.terrain_levels >= max_level_idx).float()),
   }
 
   sub_terrain_names = list(terrain_generator.sub_terrains.keys())
-  terrain_origins = terrain.terrain_origins
-  assert terrain_origins is not None
   num_cols = terrain_origins.shape[1]
   if num_cols == len(sub_terrain_names):
     types = terrain.terrain_types

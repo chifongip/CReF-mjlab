@@ -204,12 +204,12 @@ def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:
 
   class _MockCmd(UniformVelocityCommand):
     def __init__(self) -> None:
-      self.episode_start_pos_w = torch.zeros(4, 2)
+      self.episode_start_pos_w = torch.zeros(5, 2)
       self.commanded_displacement_w = torch.tensor(
-        [[12.0, 0.0], [12.0, 0.0], [12.0, 0.0], [0.2, 0.0]]
+        [[12.0, 0.0], [12.0, 0.0], [12.0, 0.0], [0.2, 0.0], [12.0, 0.0]]
       )
       self.vel_command_b = torch.tensor(
-        [[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        [[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.0, 0.0, 0.0], [0.6, 0.0, 0.0]]
       )
 
   recorded: dict[str, torch.Tensor] = {}
@@ -218,12 +218,13 @@ def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:
     recorded["move_up"] = move_up.clone()
     recorded["move_down"] = move_down.clone()
 
-  # Env 0: walked 3.5 m (past 3.0 m promotion cap) -> promote.
-  # Env 1: walked 2.5 m (between 2.0 m demote cap and 3.0 m promote cap) -> stay (no demotion!).
+  # Env 0: walked 4.5 m (past 4.2 m promotion cap) without falling -> promote.
+  # Env 1: walked 3.0 m (between 2.0 m demote cap and 4.2 m promote cap) -> stay (no demotion!).
   # Env 2: walked 1.2 m (< 2.0 m demote cap) -> demote.
-  # Env 3: standing (cmd_dist=0.2 < 1.0) -> neither promote nor demote (0.0 < 0.1 -> demote False if dist=0.5).
+  # Env 3: standing (cmd_dist=0.2 < 1.0) -> neither promote nor demote.
+  # Env 4: walked 4.5 m BUT terminated by falling -> must NOT promote (blocks stair-slide inflation).
   root_pos = torch.tensor(
-    [[3.5, 0.0, 0.8], [2.5, 0.0, 0.8], [1.2, 0.0, 0.8], [0.5, 0.0, 0.8]]
+    [[4.5, 0.0, 0.8], [3.0, 0.0, 0.8], [1.2, 0.0, 0.8], [0.5, 0.0, 0.8], [4.5, 0.0, 0.8]]
   )
   mock_terrain = SimpleNamespace(
     cfg=SimpleNamespace(
@@ -232,8 +233,8 @@ def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:
         sub_terrains={"stairs_up": None, "stairs_down": None, "gap": None, "platform": None},
       )
     ),
-    terrain_levels=torch.tensor([1, 1, 1, 1]),
-    terrain_types=torch.tensor([0, 1, 2, 3]),
+    terrain_levels=torch.tensor([1, 1, 1, 1, 9]),
+    terrain_types=torch.tensor([0, 1, 2, 3, 1]),
     terrain_origins=torch.zeros(10, 4, 3),
     update_env_origins=_update_env_origins,
   )
@@ -242,7 +243,10 @@ def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:
     common_step_counter=100,
     max_episode_length_s=20.0,
     step_dt=0.02,
-    episode_length_buf=torch.full((4,), 1000),
+    episode_length_buf=torch.full((5,), 1000),
+    termination_manager=SimpleNamespace(
+      terminated=torch.tensor([False, False, False, False, True])
+    ),
     scene=SimpleNamespace(
       terrain=mock_terrain,
       __getitem__=lambda self, k: SimpleNamespace(data=SimpleNamespace(root_link_pos_w=root_pos)),
@@ -257,7 +261,10 @@ def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:
       return SimpleNamespace(data=SimpleNamespace(root_link_pos_w=root_pos))
 
   mock_env.scene = _Scene()
-  metrics = cref_terrain_levels_vel(mock_env, torch.arange(4))  # type: ignore[arg-type]
-  assert torch.equal(recorded["move_up"], torch.tensor([True, False, False, False]))
-  assert torch.equal(recorded["move_down"], torch.tensor([False, False, True, False]))
-  assert {"mean", "max", "stairs_up", "stairs_down", "gap", "platform"} == set(metrics.keys())
+  metrics = cref_terrain_levels_vel(mock_env, torch.arange(5))  # type: ignore[arg-type]
+  assert torch.equal(recorded["move_up"], torch.tensor([True, False, False, False, False]))
+  assert torch.equal(recorded["move_down"], torch.tensor([False, False, True, False, False]))
+  assert metrics["max_level_frac"].item() == pytest.approx(0.2)
+  assert {"mean", "max", "max_level_frac", "stairs_up", "stairs_down", "gap", "platform"} == set(
+    metrics.keys()
+  )

@@ -100,6 +100,7 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   term = _make_mock_foothold_term(debug_vis=False)
   assert term.s_xz == pytest.approx(0.05)
   assert term.min_cmd_speed == pytest.approx(0.1)
+  assert term.min_air_time_s == pytest.approx(0.25)
   assert term.forward_margin_max == pytest.approx(0.20)
   assert term.min_points_per_window == 21
   assert term.recess_margin == pytest.approx(0.55)
@@ -113,6 +114,7 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]])
   cmd = torch.tensor([[0.0, 0.0, 0.0]])  # standing
   mock_env = SimpleNamespace(
+    step_dt=0.02,
     scene={
       "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=planted)),
       "foot_pointcloud": SimpleNamespace(
@@ -158,7 +160,8 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   rew_turn = term(mock_env)  # type: ignore[arg-type]
   assert torch.allclose(rew_turn, torch.zeros(1))
 
-  # Repeat confirmed swing under forward moving cmd -> scores exp(0) = 1.0 on touchdown.
+  # Short micro-shuffle swing (2 air steps = 0.04 s < min_air_time_s=0.25 s) under forward
+  # moving cmd must score 0 so rapid shuffling cannot farm foothold reward.
   cmd[0, 0] = 0.5
   cmd[0, 2] = 0.0
   mock_env.scene["feet_ground_contact"].data.force = left_air
@@ -167,8 +170,19 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
   term._cand_valid[0, 0, 0] = True
   mock_env.scene["feet_ground_contact"].data.force = planted
+  rew_short = term(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(rew_short, torch.zeros(1))
+
+  # Full swing (13 air steps = 0.26 s >= 0.25 s) under forward moving cmd -> dt-compensated
+  # exp(0) / 0.02 = 50.0 on touchdown.
+  mock_env.scene["feet_ground_contact"].data.force = left_air
+  for _ in range(13):
+    term(mock_env)  # type: ignore[arg-type]
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
+  term._cand_valid[0, 0, 0] = True
+  mock_env.scene["feet_ground_contact"].data.force = planted
   rew_move = term(mock_env)  # type: ignore[arg-type]
-  assert torch.allclose(rew_move, torch.ones(1), atol=1e-4)
+  assert torch.allclose(rew_move, torch.tensor([1.0 / 0.02]), atol=1e-3)
 
 
 def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None:
@@ -307,6 +321,7 @@ def test_foothold_debug_vis_renders_last_10_selected_and_actual_placements() -> 
   gx, gy = torch.meshgrid(xs, ys, indexing="xy")
   pts = torch.stack([gx.flatten(), gy.flatten(), torch.zeros(gx.numel())], dim=-1)
   mock_env = SimpleNamespace(
+    step_dt=0.02,
     scene={
       "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=planted)),
       "foot_pointcloud": SimpleNamespace(
@@ -610,6 +625,7 @@ def test_stance_aware_gating_on_stairs_gap_takeoff_and_flight() -> None:
     left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, right_fz]]])
     cmd = torch.tensor([[vx_cmd, 0.0, 0.0]])
     env = SimpleNamespace(
+      step_dt=0.02,
       scene={
         "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=planted)),
         "foot_pointcloud": SimpleNamespace(
@@ -726,12 +742,15 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   env.sim.forward()
   env.sim.sense()
   fh_term = env.reward_manager.get_term_cfg("foothold_placement").func
-  # 2-step OR contact_filt requires two consecutive unloaded calls to confirm liftoff.
+  # 2-step OR contact_filt requires two consecutive unloaded calls to confirm liftoff;
+  # hold in air for 13 total steps (0.26 s >= min_air_time_s=0.25 s) before landing.
   rew_lo_1 = fh_term(env)
   rew_lo_2 = fh_term(env)
   assert torch.allclose(rew_lo_1, torch.zeros_like(rew_lo_1))
   assert torch.allclose(rew_lo_2, torch.zeros_like(rew_lo_2))
   assert fh_term._cand_valid.any(), "Liftoff failed to find valid foothold candidates"
+  for _ in range(11):
+    assert torch.allclose(fh_term(env), torch.zeros_like(rew_lo_1))
 
   # Land forward onto the step-1 candidate tread center (~2.65 m, +0.20 m elevation) and settle contact.
   pose[:, 0] += 0.42

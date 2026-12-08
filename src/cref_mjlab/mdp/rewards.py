@@ -338,10 +338,11 @@ def base_height_exp(
   env: ManagerBasedRlEnv,
   sensor_name: str = "feet_ground_contact",
   target_height: float = TARGET_BASE_HEIGHT,
+  sigma: float = 0.02,
   force_threshold: float = 1.0,
   asset_cfg: SceneEntityCfg = _FEET_BODY_CFG,
 ) -> torch.Tensor:
-  """Base height above supporting feet exp(-10 * |(z_base - z_supp) - target_height|) (Eq. 5)."""
+  """Base height above supporting feet exp(-(rel_h - target_height)^2 / sigma) (Eq. 5 G1 adapt)."""
   asset: Entity = env.scene[asset_cfg.name]
   body_ids = _resolve_entity_ids(
     asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
@@ -359,7 +360,7 @@ def base_height_exp(
     fallback_z,
   )
   rel_h = asset.data.root_link_pos_w[:, 2] - z_supp
-  return torch.exp(-10.0 * torch.abs(rel_h - target_height))
+  return torch.exp(-torch.square(rel_h - target_height) / sigma)
 
 
 def lin_vel_z_l2(
@@ -390,11 +391,12 @@ def action_smoothness_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 class FeetAirTimeReward(ManagerTermBase):
-  """Contact-filtered air-time deadband penalty at touchdown (adapted from Table I).
+  """Contact-filtered, dt-compensated air-time deadband penalty at touchdown (adapted from Table I).
 
-  Evaluates ``sum_f I_first^f * ([threshold_s - T_air^f]_+ + overshoot_weight * [T_air^f - max_air_time_s]_+)``
+  Evaluates ``(1 / dt) * sum_f I_first^f * ([threshold_s - T_air^f]_+ + overshoot_weight * [T_air^f - max_air_time_s]_+)``
   so steps shorter than ``threshold_s`` (shuffling) and prolonged one-leg hesitation
-  past ``max_air_time_s`` are both penalized, with zero bonus for stalling on one leg.
+  past ``max_air_time_s`` are both penalized as true dt-invariant impulses under
+  ``scale_rewards_by_dt = True``, with zero bonus for stalling on one leg.
   Applies a 2-step OR contact filter (``contact | prev_contact`` on ``|F_z| > force_threshold``)
   and gates touchdown evaluation to moving commands (``||u_cmd|| >= u_s``).
   """
@@ -405,8 +407,8 @@ class FeetAirTimeReward(ManagerTermBase):
     self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
     self.command_name: str | None = params.get("command_name", "twist")
     self.u_s: float = float(params.get("u_s", 0.1))
-    self.threshold_s: float = float(params.get("threshold_s", 0.5))
-    self.max_air_time_s: float = float(params.get("max_air_time_s", 0.6))
+    self.threshold_s: float = float(params.get("threshold_s", 0.4))
+    self.max_air_time_s: float = float(params.get("max_air_time_s", 0.9))
     self.overshoot_weight: float = float(params.get("overshoot_weight", 0.5))
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
     self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
@@ -443,7 +445,7 @@ class FeetAirTimeReward(ManagerTermBase):
       val = val * is_moving
     self._air_time = torch.where(contact_filt, torch.zeros_like(self._air_time), self._air_time)
     self._has_prev.fill_(True)
-    return val
+    return val / env.step_dt
 
 
 def foot_slip_penalty(
@@ -553,7 +555,10 @@ class FootImpactVelReward(ManagerTermBase):
     self._prev_contact.copy_(in_contact)
     self._has_prev.fill_(True)
     excess = torch.clamp(impact_speed - self.v_0, min=0.0)
-    return torch.sum(in_contact.float() * excess, dim=-1)
+    # Touchdown impact is a 1-step impulse (divided by env.step_dt for dt-invariance under
+    # scale_rewards_by_dt=True); sustained contact remains a continuous rate.
+    per_foot = torch.where(touchdown, excess / env.step_dt, in_contact.float() * excess)
+    return torch.sum(per_foot, dim=-1)
 
 
 def dof_pos_limits(

@@ -135,22 +135,24 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
     [[[0.0, 0.0, -1.5], [0.0, 0.0, -0.2]], [[0.0, 0.0, -0.3], [0.0, 0.0, -2.0]]]
   )
   assert torch.allclose(iv_term(mock_env), torch.zeros(2))  # in air -> 0
-  # Touchdown on both feet with post-impact vz=0: pre-impact excess is [1.0, 1.5].
+  # Touchdown on both feet with post-impact vz=0: pre-impact excess is [1.0, 1.5],
+  # dt-compensated (/ 0.02 = * 50) -> [50.0, 75.0].
   mock_env.scene["feet_ground_contact"].data.force = torch.tensor(
     [[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]], [[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]]
   )
   mock_env.scene["robot"].data.body_link_lin_vel_w = torch.zeros(2, 2, 3)
-  assert torch.allclose(iv_term(mock_env), torch.tensor([1.0, 1.5]), atol=1e-6)
+  assert torch.allclose(iv_term(mock_env), torch.tensor([1.0, 1.5]) / 0.02, atol=1e-4)
   # Sustained contact at vz=0 -> 0.
   assert torch.allclose(iv_term(mock_env), torch.zeros(2))
 
-  # Contact-filtered FeetAirTimeReward ignores sub-1 N chatter, 1-step drops, and standing cmds.
+  # Contact-filtered, dt-compensated FeetAirTimeReward ignores sub-1 N chatter, 1-step drops, and standing cmds.
   at_cfg = SimpleNamespace(
     params={
       "sensor_name": "feet_ground_contact",
       "command_name": "twist",
       "u_s": 0.1,
-      "threshold_s": 0.5,
+      "threshold_s": 0.4,
+      "max_air_time_s": 0.9,
       "force_threshold": 1.0,
     }
   )
@@ -173,22 +175,21 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   mock_env.scene["feet_ground_contact"].data.force = foot0_air
   for _ in range(5):
     assert torch.allclose(at_term(mock_env), torch.zeros(2))
-  # Touchdown: env 0 (moving, vx=0.5) gets (0.5 - 0.10) = 0.40; env 1 (standing) gated to 0.0.
+  # Touchdown: env 0 (moving, vx=0.5) gets (0.4 - 0.10) / 0.02 = 15.0; env 1 (standing) gated to 0.0.
   mock_env.scene["feet_ground_contact"].data.force = planted
-  assert torch.allclose(at_term(mock_env), torch.tensor([0.40, 0.0]), atol=1e-6)
-  # Healthy 0.54 s swing (27 steps in air) lies inside [0.5, 0.6] deadband -> 0.0 (no bonus).
+  assert torch.allclose(at_term(mock_env), torch.tensor([0.30 / 0.02, 0.0]), atol=1e-4)
+  # Healthy 0.54 s swing (27 steps in air) lies inside [0.4, 0.9] deadband -> 0.0 (no bonus).
   mock_env.scene["feet_ground_contact"].data.force = foot0_air
   for _ in range(27):
     assert torch.allclose(at_term(mock_env), torch.zeros(2))
   mock_env.scene["feet_ground_contact"].data.force = planted
-  assert torch.allclose(at_term(mock_env), torch.zeros(2), atol=1e-6)
-  # Prolonged 1.0 s flamingo hesitation (50 steps in air) -> overshoot 0.5 * (1.0 - 0.6) = 0.20
-  # (unit test uses the term's 0.6 s default; the task config raises the ceiling to 0.9 s).
+  assert torch.allclose(at_term(mock_env), torch.zeros(2), atol=1e-5)
+  # Prolonged 1.1 s flamingo hesitation (55 steps in air) -> overshoot 0.5 * (1.1 - 0.9) / 0.02 = 5.0.
   mock_env.scene["feet_ground_contact"].data.force = foot0_air
-  for _ in range(50):
+  for _ in range(55):
     assert torch.allclose(at_term(mock_env), torch.zeros(2))
   mock_env.scene["feet_ground_contact"].data.force = planted
-  assert torch.allclose(at_term(mock_env), torch.tensor([0.20, 0.0]), atol=1e-5)
+  assert torch.allclose(at_term(mock_env), torch.tensor([0.10 / 0.02, 0.0]), atol=1e-4)
 
   # FeetContactReward uses matching 2-step OR contact_filt so 1-step unloads cannot farm reward.
   fc_cfg = SimpleNamespace(
@@ -374,16 +375,20 @@ def test_all_table1_rewards_active_and_finite() -> None:
   }
   assert set(cfg.rewards.keys()) == expected_terms
   assert cfg.rewards["ang_vel_tracking"].weight == pytest.approx(2.5)
-  assert cfg.rewards["feet_air_time"].weight == pytest.approx(-8.0)
+  assert cfg.rewards["base_height"].params["sigma"] == pytest.approx(0.02)
+  assert cfg.rewards["feet_air_time"].weight == pytest.approx(-0.75)
+  assert cfg.rewards["feet_air_time"].params["threshold_s"] == pytest.approx(0.4)
   assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.9)
   assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
-  assert cfg.rewards["foothold_placement"].weight == pytest.approx(3.0)
+  assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.05)
+  assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.25)
   assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.20)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
   assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params
   assert cfg.rewards["feet_swing_clearance"].params["min_progress_speed"] == pytest.approx(0.2)
+  assert cfg.rewards["foot_impact_vel"].weight == pytest.approx(-0.05)
   assert cfg.rewards["foot_impact_vel"].params["v_0"] == pytest.approx(1.0)
   assert cfg.rewards["foot_impact_acc"].params["a_0"] == pytest.approx(75.0)
   assert load_env_cfg("CReF-G1-Flat").rewards["ang_vel_tracking"].weight == pytest.approx(2.5)

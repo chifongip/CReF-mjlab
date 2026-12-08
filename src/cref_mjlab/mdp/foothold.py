@@ -218,6 +218,7 @@ class FootholdPlacementReward(ManagerTermBase):
     self.recess_margin: float = float(params.get("recess_margin", 0.55))
     self.s_xz: float = float(params.get("s_xz", 0.05))
     self.min_cmd_speed: float = float(params.get("min_cmd_speed", 0.1))
+    self.min_air_time_s: float = float(params.get("min_air_time_s", 0.25))
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))
     self.forward_margin_max: float = float(params.get("forward_margin_max", 0.20))
     self.forward_eps: float = float(params.get("forward_eps", 1e-4))
@@ -256,6 +257,9 @@ class FootholdPlacementReward(ManagerTermBase):
     )
     self._prev_contact = torch.zeros(
       self.num_envs, 2, dtype=torch.bool, device=self.device
+    )
+    self._air_time = torch.zeros(
+      self.num_envs, 2, dtype=torch.float32, device=self.device
     )
     self._cand_pos_w = torch.zeros(
       self.num_envs, 2, self.num_windows, 3, dtype=torch.float32, device=self.device
@@ -410,6 +414,7 @@ class FootholdPlacementReward(ManagerTermBase):
       env_ids = slice(None)
     self._prev_raw_contact[env_ids] = False
     self._prev_contact[env_ids] = False
+    self._air_time[env_ids] = 0.0
     self._cand_pos_w[env_ids] = 0.0
     self._cand_valid[env_ids] = False
     self._liftoff_fwd_xy[env_ids, :, 0] = 1.0
@@ -435,6 +440,10 @@ class FootholdPlacementReward(ManagerTermBase):
 
     liftoff = self._prev_contact & ~in_contact  # [B, 2]
     touchdown = ~self._prev_contact & in_contact  # [B, 2]
+
+    # Track per-foot air time identically to FeetAirTimeReward (incrementing before
+    # touchdown scoring compensates the 1-step OR contact_filt delay).
+    self._air_time = self._air_time + env.step_dt
 
     foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
 
@@ -539,8 +548,9 @@ class FootholdPlacementReward(ManagerTermBase):
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None
       is_forward = cmd[td_env, 0] >= self.min_cmd_speed
+      air_time_ok = self._air_time[td_env, td_foot] >= (self.min_air_time_s - 1e-6)
       td_rew = torch.where(
-        has_cand & is_forward,
+        has_cand & is_forward & air_time_ok,
         torch.exp(-min_dist / self.s_xz),
         torch.zeros_like(min_dist),
       )
@@ -549,5 +559,8 @@ class FootholdPlacementReward(ManagerTermBase):
       )
       reward.index_add_(0, td_env, td_rew)
 
+    self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
     self._prev_contact.copy_(in_contact)
-    return reward
+    # Divide by step_dt so touchdown foothold placement is a dt-invariant impulse under
+    # scale_rewards_by_dt=True.
+    return reward / env.step_dt
