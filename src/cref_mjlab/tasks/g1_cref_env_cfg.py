@@ -58,7 +58,9 @@ from cref_mjlab.mdp.commands import make_cref_command_cfg, make_cref_terrain_com
 from cref_mjlab.mdp.curriculums import cref_terrain_levels_vel
 from cref_mjlab.mdp.events import reset_root_state_tile_axis
 from cref_mjlab.mdp.terminations import (
+  StallTermination,
   bad_orientation,
+  heading_deviation_exceeded,
   out_of_terrain_bounds,
   root_height_below_feet_threshold,
   time_out,
@@ -229,14 +231,30 @@ def make_g1_cref_env_cfg(
       concatenate_terms=True,
       enable_corruption=False,
     ),
+    "priv_terrain_scan": ObservationGroupCfg(
+      terms={
+        "terrain_height_scan": ObservationTermCfg(
+          func=envs_mdp.height_scan,
+          params={"sensor_name": "terrain_scan"},
+          scale=1.0,
+        )
+      },
+      concatenate_terms=True,
+      enable_corruption=False,
+    ),
   }
 
-  # All 21 Table I reward terms plus G1 torso stability and swing clearance adaptations.
+  # All 21 Table I reward terms plus G1 torso stability, swing clearance, and edge-contact shaping.
   rewards: dict[str, RewardTermCfg] = {
     "lin_vel_tracking": RewardTermCfg(
       func=lin_vel_tracking_exp,
       weight=2.5,
-      params={"command_name": "twist", "sigma_v": 0.25, "v_s": 0.2},
+      params={
+        "command_name": "twist",
+        "sigma_v": 0.25,
+        "v_s": 0.2,
+        "use_heading_gate": not flat_only,
+      },
     ),
     "ang_vel_tracking": RewardTermCfg(
       func=ang_vel_tracking_exp,
@@ -360,6 +378,14 @@ def make_g1_cref_env_cfg(
         "debug_vis": False,
       },
     )
+    rewards["foot_edge_contact"] = RewardTermCfg(
+      func=fcqr_foothold_penalty,
+      weight=-1.2,
+      params={
+        "ray_sensor_name": "foot_pointcloud",
+        "contact_sensor_name": "feet_ground_contact",
+      },
+    )
 
   events = {
     "reset_base": EventTermCfg(
@@ -455,6 +481,23 @@ def make_g1_cref_env_cfg(
     terminations["out_of_terrain_bounds"] = TerminationTermCfg(
       func=out_of_terrain_bounds, time_out=True
     )
+    terminations["heading_deviation"] = TerminationTermCfg(
+      func=heading_deviation_exceeded,
+      params={
+        "command_name": "twist",
+        "max_heading_error_rad": math.radians(75.0),
+        "min_cmd_speed": 0.1,
+      },
+    )
+    terminations["stalled"] = TerminationTermCfg(
+      func=StallTermination,
+      params={
+        "command_name": "twist",
+        "min_cmd_speed": 0.3,
+        "window_s": 3.5,
+        "min_displacement_m": 0.35,
+      },
+    )
     curriculum = {
       "terrain_levels": CurriculumTermCfg(
         func=cref_terrain_levels_vel,
@@ -518,6 +561,8 @@ def make_g1_cref_env_cfg(
         **cfg.events,
       }
     cfg.terminations.pop("out_of_terrain_bounds", None)
+    cfg.terminations.pop("heading_deviation", None)
+    cfg.terminations.pop("stalled", None)
     cfg.curriculum = {}
     if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
       cfg.scene.terrain.terrain_generator.curriculum = False

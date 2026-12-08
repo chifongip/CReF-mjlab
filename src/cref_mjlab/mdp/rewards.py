@@ -10,7 +10,8 @@ from mjlab.entity import Entity
 from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor, RayCastSensor
-from mjlab.utils.lab_api.math import quat_apply_inverse
+from mjlab.tasks.velocity.mdp import UniformVelocityCommand
+from mjlab.utils.lab_api.math import quat_apply_inverse, wrap_to_pi
 
 from cref_mjlab.robots.g1 import (
   ALL_JOINT_NAMES,
@@ -82,9 +83,15 @@ def lin_vel_tracking_exp(
   command_name: str = "twist",
   sigma_v: float = 0.25,
   v_s: float = 0.2,
+  use_heading_gate: bool = False,
   asset_cfg: SceneEntityCfg = _DEFAULT_ROBOT,
 ) -> torch.Tensor:
-  """Low-speed-aware planar linear velocity tracking reward (Table I)."""
+  """Low-speed-aware planar linear velocity tracking reward (Table I).
+
+  When ``use_heading_gate=True`` on heading-controlled obstacle terrains, scales moving
+  velocity tracking by ``clamp(cos(heading - heading_target), min=0)`` so turning
+  90-180 deg away from an obstacle cannot still earn full body-frame velocity reward.
+  """
   asset: Entity = env.scene[asset_cfg.name]
   cmd = env.command_manager.get_command(command_name)
   assert cmd is not None
@@ -95,7 +102,14 @@ def lin_vel_tracking_exp(
   l1_err = torch.norm(err, p=1, dim=-1)
   l2_sq_err = torch.sum(err * err, dim=-1)
   blended = is_low_speed * l1_err + (1.0 - is_low_speed) * l2_sq_err
-  return torch.exp(-blended / sigma_v)
+  rew = torch.exp(-blended / sigma_v)
+  if use_heading_gate:
+    cmd_term = env.command_manager.get_term(command_name)
+    if isinstance(cmd_term, UniformVelocityCommand) and cmd_term.cfg.heading_command:
+      heading_err = wrap_to_pi(asset.data.heading_w - cmd_term.heading_target)
+      cos_gate = torch.cos(heading_err).clamp(min=0.0)
+      rew = is_low_speed * rew + (1.0 - is_low_speed) * (rew * cos_gate)
+  return rew
 
 
 def ang_vel_tracking_exp(

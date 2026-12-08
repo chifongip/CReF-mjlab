@@ -16,8 +16,11 @@ Verify all four invariants before editing any reward weight, kernel, or command 
    - `FeetContactReward`, `FeetAirTimeReward`, and `FeetSwingClearanceReward` must all use the identical **2-step OR `contact_filt`** (`|F_z| > 1.0 N`). Mixing unfiltered contact with 2-step OR contact creates a zero-penalty 1-step micro-unload exploit.
 3. **Anti-Flamingo (One-Leg Hovering) Guard**:
    - `FeetAirTimeReward` must award **zero bonus** for $T_{\text{air}} > 0.4\text{ s}$ (two-sided deadband `[0.4, 0.9] s`), and `FeetSwingClearanceReward` must gate on swing progress $\max(v_{\text{fwd}}, v_{\text{up}}) \ge 0.2\text{ m/s}$ so hovering one leg in place cannot farm clearance reward.
-4. **Anti-Circling / Pad-Avoidance Guard**:
-   - Because `lin_vel_tracking` is body-frame and `ang_vel_tracking` saturates at `0`, obstacle traversal must remain strictly more rewarding than turning `90°–180°` to stay on the central flat pad. Current setup enforces `ang_vel_tracking = 2.5` (matching `lin_vel_tracking`), `heading_control_stiffness = 1.0`, and `ang_vel_z ∈ [-1.0, 1.0] rad/s` so wrong-heading avoidance drops `ang_vel_tracking` to `~1.8%`.
+4. **Anti-Circling / Pad-Avoidance & Anti-Stalling Guards**:
+   - Because unconditional survival/posture rewards (`~+6.8/s`) can still outweigh risky obstacle traversal if stalling or turning away survives 20 s, obstacle tasks enforce: (a) **heading-gated `lin_vel_tracking`** (`* clamp(cos(heading_err), min=0)`), (b) `ang_vel_tracking = 2.5` (`stiffness = 1.0`, `ang_vel_z ∈ [-1, 1]`), (c) **`heading_deviation` failure termination** (`|Δψ| > 75°`), and (d) **`stalled` failure termination** (`< 0.35 m` net XY displacement over `3.5 s` while `||cmd_xy|| >= 0.3 m/s`).
+5. **Push-Pull Edge Safety & Underfoot Geometry Supervision**:
+   - `foothold_placement` (`+0.25`, `dt`-comp.) pulls swing feet toward tread/landing centers, while dense `foot_edge_contact` (`fcqr_foothold_penalty`, `-1.2`) penalizes overhanging stair/gap ledges on every stance step.
+   - Training-only auxiliary `terrain_recon_head` (`Loss/terrain_recon`, `coef = 0.5`, PIE/START style) predicts the 187-ray `priv_terrain_scan` from the recurrent fusion latent `y_t`, giving dense 3D underfoot supervision to `DepthTokenizer + CrossModalAttention + GRF + GRU` with zero inference/ONNX overhead.
 
 ---
 
@@ -25,7 +28,9 @@ Verify all four invariants before editing any reward weight, kernel, or command 
 
 | Parameter / Reward | Paper Table I (X2) | G1-Calibrated Value | Rationale |
 | :--- | :---: | :---: | :--- |
-| `ang_vel_tracking` | `1.5` | **`2.5`** | Matches `lin_vel_tracking = 2.5` (with `stiffness = 1.0`, `ang_vel_z ∈ [-1, 1]`) so sharp-turn pad avoidance is strictly worse than crossing obstacles. |
+| `lin_vel_tracking` | `2.5` (body-frame) | **`2.5`** + **`use_heading_gate=True`** on obstacles | Multiplies moving tracking by `clamp(cos(Δψ), 0)` so sharp-turn stair avoidance earns `0` velocity reward. |
+| `ang_vel_tracking` | `1.5` | **`2.5`** | Matches `lin_vel_tracking = 2.5` (with `stiffness = 1.0`, `ang_vel_z ∈ [-1, 1]`) and paired with `heading_deviation` (`75°`) + `stalled` (`3.5 s / 0.35 m`) failure terminations. |
+| `foot_edge_contact` | *(FCQR ablation only)* | **`-1.2`** (`fcqr_foothold_penalty`, `r = 0.12 m`, `dz > 0.05 m`) | Dense stance overhang penalty paired with positive `foothold_placement` (push-pull edge safety on `stairs_down` and `gap`; `0.0` on flat ground). |
 | `feet_air_time` | `-2.5`, `(0.5 - T_air)` | **`-0.75`** (`dt`-comp.), `[0.4 - T_air]_+ + 0.5[T_air - 0.9]_+` | True per-touchdown impulse; `0.4 s` floor matches G1 natural stair/walk cadence while `0.9 s` ceiling permits wide gap strides without flamingo hovering. |
 | `foothold_placement` | `2.0` (`s_xz` unspec.) | **`0.25`** (`dt`-comp.), `s_xz = 0.05 m`, `min_air_time_s = 0.20 s`, alternation gate, center + stance-aware gating (`forward_margin_max = 0.15 m`) | True per-touchdown impulse (`~+0.55–0.63/s` at 2.2–2.5 steps/s); `T_air >= 0.20 s` + alternation gate + $w_{\text{fh}} < |w_{\text{air}}| T_0$ blocks shuffling and one-leg scooting while `0.15 m` margin preserves Step `k+1` across full `30 cm` tread placement variation. |
 | `base_height` | `0.8`, `exp(-10 \|h - 0.55\|)` | **`0.8`**, **`h_target = 0.70 m`** (ankle), Gaussian `exp(-(h - 0.70)^2 / 0.02)` | `0.75 m` was `0.7 cm` below G1 straight-leg lockout (`0.757 m`), preventing knee bend on `stairs_down` and wide gaps; `0.70 m` + L2 keeps crisp flat posture while allowing cheap transient `10–15 cm` crouches. |

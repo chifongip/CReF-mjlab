@@ -34,6 +34,8 @@ class CReFActorCfg(RslRlModelCfg):
   proprio_hidden_dim: int = 128
   gru_hidden_dim: int = 256
   detach_estimator: bool = True
+  terrain_recon_obs_key: str | None = "priv_terrain_scan"
+  terrain_recon_hidden_dim: int = 256
   ablation: Literal["full", "no_cross_attn", "no_grf", "no_highway_gate"] = "full"
 
 
@@ -58,6 +60,9 @@ class CReFPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   use_mixed_precision: bool = True
   vel_estimator_loss_coef: float = 1.0
   vel_obs_key: str = "priv_base_lin_vel"
+  terrain_recon_loss_coef: float = 0.5
+  terrain_obs_key: str = "priv_terrain_scan"
+  terrain_recon_clip: tuple[float, float] = (-1.5, 2.5)
 
 
 @dataclass

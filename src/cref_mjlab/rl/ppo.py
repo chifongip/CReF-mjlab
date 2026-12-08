@@ -33,12 +33,18 @@ class CReFPPO(PPO):
     *args,
     vel_estimator_loss_coef: float = 1.0,
     vel_obs_key: str = "priv_base_lin_vel",
+    terrain_recon_loss_coef: float = 0.5,
+    terrain_obs_key: str = "priv_terrain_scan",
+    terrain_recon_clip: tuple[float, float] = (-1.5, 2.5),
     min_learning_rate: float = 5e-5,
     **kwargs,
   ) -> None:
     super().__init__(*args, **kwargs)
     self.vel_estimator_loss_coef = float(vel_estimator_loss_coef)
     self.vel_obs_key = vel_obs_key
+    self.terrain_recon_loss_coef = float(terrain_recon_loss_coef)
+    self.terrain_obs_key = terrain_obs_key
+    self.terrain_recon_clip = (float(terrain_recon_clip[0]), float(terrain_recon_clip[1]))
     self.min_learning_rate = float(min_learning_rate)
     self._device_type = torch.device(self.device).type
 
@@ -87,6 +93,8 @@ class CReFPPO(PPO):
     mean_surrogate_loss = torch.zeros((), device=self.device, dtype=torch.float32)
     mean_entropy = torch.zeros((), device=self.device, dtype=torch.float32)
     mean_vel_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+    mean_terrain_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+    has_terrain_loss = False
 
     generator = self.storage.recurrent_mini_batch_generator(
       self.num_mini_batches, self.num_learning_epochs
@@ -180,6 +188,23 @@ class CReFPPO(PPO):
         + self.vel_estimator_loss_coef * vel_loss
       )
 
+      # Optional auxiliary underfoot terrain height-scan reconstruction loss (PIE/START style).
+      terrain_pred = getattr(self.actor, "last_terrain_pred", None)
+      if (
+        self.terrain_recon_loss_coef > 0.0
+        and terrain_pred is not None
+        and self.terrain_obs_key in batch.observations
+      ):
+        terrain_target = (
+          unpad_trajectories(batch.observations[self.terrain_obs_key], batch.masks)
+          .float()
+          .clamp(self.terrain_recon_clip[0], self.terrain_recon_clip[1])
+        )
+        terrain_loss = F.mse_loss(terrain_pred.float(), terrain_target)
+        loss = loss + self.terrain_recon_loss_coef * terrain_loss
+        mean_terrain_loss += terrain_loss.detach()
+        has_terrain_loss = True
+
       self.optimizer.zero_grad(set_to_none=True)
       loss.backward()
       if self.is_multi_gpu:
@@ -203,12 +228,15 @@ class CReFPPO(PPO):
     num_updates = self.num_learning_epochs * self.num_mini_batches
     self.storage.clear()
 
-    return {
+    metrics = {
       "value": (mean_value_loss / num_updates).item(),
       "surrogate": (mean_surrogate_loss / num_updates).item(),
       "entropy": (mean_entropy / num_updates).item(),
       "velocity_estimator": (mean_vel_loss / num_updates).item(),
     }
+    if has_terrain_loss:
+      metrics["terrain_recon"] = (mean_terrain_loss / num_updates).item()
+    return metrics
 
   def broadcast_parameters(self) -> None:
     """Broadcast model parameters and buffers across ranks (channels_last-safe)."""

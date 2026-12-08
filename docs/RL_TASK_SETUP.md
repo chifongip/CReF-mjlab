@@ -80,6 +80,7 @@ tests/                      # Unit, integration, playback, and sim2sim test suit
 | `depth` ($D_t$, Sec. II.B.1) | Actor & Estimator | `(1, 48, 64)` | Disabled (zero noise) | `DepthObservationTerm`: **20 Hz** sample-and-hold; misses (`<= 0.0`) remapped to `d_max = 3.0 m`, clamped `[0.1, 3.0] m`, normalized `raw / 3.0 - 0.5` |
 | `critic` ($s_t$, Eq. 3) | Asymmetric Critic | `(244,)` | Disabled | Noise-free scaled `proprio` (54) + body-frame `base_lin_vel` (3) + `terrain_height_scan` (187, `scale=1.0`); `obs_normalization=True` |
 | `priv_base_lin_vel` ($v_t$, Eq. 7) | Velocity Estimator | `(3,)` | Disabled | Unscaled ground-truth body-frame `base_lin_vel` (m/s) for $\ell_2$ supervision |
+| `priv_terrain_scan` ($m_t$, PIE/START aux.) | Terrain Recon. Head | `(187,)` | Disabled | Training-only ground-truth `terrain_scan` heights (`clamped [-1.5, 2.5] m`) supervising `y_t -> m_t` MSE (`coef = 0.5`) |
 
 ---
 
@@ -116,6 +117,8 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | | `out_of_terrain_bounds` | `time_out = True` | Exits generated terrain footprint (`mjlab` default) |
 | | `bad_orientation` | `time_out = False` | Tilt angle from world vertical `> 1.2 rad` |
 | | `root_height_below_feet` | `time_out = False` | `pelvis_z - min(left_ankle_z, right_ankle_z) < 0.35 m` |
+| | `heading_deviation` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `\|yaw - heading_target\| > 75°` while `\|\|cmd_xy\|\| >= 0.1 m/s` |
+| | `stalled` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): net XY displacement `< 0.35 m` over `3.5 s` while `\|\|cmd_xy\|\| >= 0.3 m/s` |
 
 ---
 
@@ -125,7 +128,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 
 | Term | Expression | Paper $w_i$ | Code $w_i$ | Status | Key Constants & Implementation Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| `lin_vel_tracking` | $\exp(-(\mathbb{I}_s \|e_v\|_1 + (1-\mathbb{I}_s)\|e_v\|_2^2)/\sigma_v)$ | `2.5` | `2.5` | Exact | $\sigma_v = 0.25$, $v_s = 0.2\text{ m/s}$, body-frame `v_xy` |
+| `lin_vel_tracking` | $\exp(-(\mathbb{I}_s \|e_v\|_1 + (1-\mathbb{I}_s)\|e_v\|_2^2)/\sigma_v) \cdot \cos_+(\Delta\psi)$ | `2.5` | `2.5` | G1 Adapt | $\sigma_v = 0.25$, $v_s = 0.2\text{ m/s}$; `use_heading_gate = True` on obstacles (`False` on `Flat`) |
 | `ang_vel_tracking` | $\exp(-(\omega_z - \omega_z^{\text{cmd}})^2/\sigma_\omega)$ | `1.5` | `2.5` | G1 Adapt | $\sigma_\omega = 0.25$; matched to `lin_vel_tracking` against sharp-turn pad avoidance |
 | `orientation` | $\exp(-10 \|r_{xy}^{\text{grav}}\|_2)$ | `1.0` | `1.0` | Exact | Pelvis projected gravity XY L2 norm |
 | `torso_orientation` | $\exp(-(\|r_{xy}^{\text{grav, torso}}\|_2^2 + q_{\text{waist\_yaw}}^2)/0.05)$ | — | `1.0` | G1 Add | Stabilizes G1 3-DoF waist & torso-mounted depth camera (`RPL-mjlab`) |
@@ -133,6 +136,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `feet_swing_clearance` | $\mathbb{I}_{\text{mov}}\mathbb{I}_{\text{single}}\mathbb{I}(v_{\text{prog}} \ge 0.2)\operatorname{clamp}(z^{\text{sole}} - \max(z^{\text{terr}}, z^{\text{stance}}), 0, h)/h$ | — | `0.5` | G1 Add | Clearance over `foot_pointcloud` `x ∈ [-0.08, 0.20] m` floored at stance sole, `h = 0.10 m` |
 | `feet_y_distance` | $\exp(-10 |d_y^{\text{feet}} - 0.24|)$ | `0.1` | `0.1` | G1 Geom | Target `0.27 -> 0.24 m` for G1; yaw-invariant lateral ankle separation |
 | `foothold_placement` | $\frac{1}{\Delta t}\sum_f I_{\text{td}}^f \mathbb{I}(T_{\text{air}}^f \ge 0.20)\mathbb{I}_{\text{alt}}\exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | `0.25` (`dt`-comp.) | G1 Adapt | `s_xz = 0.05 m`, `min_air_time_s = 0.20 s`, alternation gate, center + stance-aware gating (`forward_margin_max = 0.15 m`); `foothold_fcqr` (`-2.0`) in `CReF-G1-FCQR` |
+| `foot_edge_contact` | $\sum_f \mathbb{I}(\|F_z^f\| > 5)\,\text{bad\_ratio}(r=0.12, \Delta z > 0.05)$ | — | `-1.2` | G1 Add | Dense stance overhang penalty (`fcqr_foothold_penalty`) paired with `foothold_placement` (omitted in `CReF-G1-FCQR`) |
 | `base_height` | $\exp(-((z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.70)^2 / 0.02)$ (Eq. 5) | `0.8` | `0.8` | G1 Geom | Target `0.55 -> 0.70 m` (ankle, `0.735 m` sole) + Gaussian `sigma = 0.02` for crouch headroom; `\|F_z\| > 1 N`, zero-contact fallback `min(feet_z)` |
 | `lin_vel_z` | $v_z^2$ | `-1.0` | `-0.4` | G1 Adapt | Relaxed for continuous step-over-step stair climbing |
 | `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | `-0.05` | Exact | Pelvis roll/pitch angular velocity |
@@ -168,7 +172,7 @@ All architecture equations (Eq. 6–16) match the paper verbatim; layer widths a
 - **Proprio Tokenizer $\mathcal{P}_\phi$ & Cross-Modal Attention (Eq. 8–11)**: MLP `57 → 128 → 128` (ELU); 4-head `MultiheadAttention(embed_dim=128, num_heads=4, bias=False)` with `q = LN(e_p)`, `k = v = LN(Z_t)` $\to x_t = [e_t^p; \bar{e}_t^d] \in \mathbb{R}^{256}$.
 - **GRF (Eq. 12–14)**: `LN(256) → Linear(256, 256) → ELU → Linear(256, 512)` $\to c_t, g_t \in \mathbb{R}^{256}$, $f_t = x_t + c_t \odot \sigma(g_t)$.
 - **Recurrent Fusion & Highway Gate (Eq. 15–16)**: `GRU(256, 256) → Linear(256, 256, bias=False)` $\to z_t^{\text{rec}}$; `Linear(512, 256) + Sigmoid` $\to \beta_t$; $y_t = \beta_t \odot z_t^{\text{rec}} + (1 - \beta_t) \odot f_t$.
-- **Policy Head & Critic**: Actor MLP `[512, 256, 128] → 15` (ELU) + diagonal scalar `GaussianDistribution(init_std=1.0)`. Critic `MLPModel` `[512, 256, 128] → 1` (ELU) on `244`-d `critic` obs (`obs_normalization=True`).
+- **Policy Head, Aux. Terrain Recon & Critic**: Actor MLP `[512, 256, 128] → 15` (ELU) + diagonal scalar `GaussianDistribution(init_std=1.0)`. Training-only auxiliary `terrain_recon_head` (`256 → 256 → 187`, ELU, `terrain_recon_loss_coef = 0.5`, omitted in rollout/ONNX) predicts `priv_terrain_scan` from `y_t`. Critic `MLPModel` `[512, 256, 128] → 1` (ELU) on `244`-d `critic` obs (`obs_normalization=True`).
 - **Dual-Recurrent Packing**: `CReFActorModel.get_hidden_state()` returns `(h_gru, h_est, c_est)` — a 3-tuple of `(1, B, H)` tensors handled natively by `rsl-rl` 5.5.2 `RolloutStorage`.
 
 ### PPO, Multi-GPU & Playback

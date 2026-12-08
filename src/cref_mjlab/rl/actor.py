@@ -94,6 +94,8 @@ class CReFActorModel(MLPModel):
     proprio_hidden_dim: int = 128,
     gru_hidden_dim: int = 256,
     detach_estimator: bool = True,
+    terrain_recon_obs_key: str | None = "priv_terrain_scan",
+    terrain_recon_hidden_dim: int = 256,
     ablation: Literal["full", "no_cross_attn", "no_grf", "no_highway_gate"] = "full",
   ) -> None:
     self.proprio_obs_key = proprio_obs_key
@@ -169,6 +171,24 @@ class CReFActorModel(MLPModel):
       use_highway_gate=(ablation != "no_highway_gate"),
     )
 
+    # Training-only auxiliary terrain height-scan reconstruction head (PIE/START style):
+    # gives dense 3D underfoot geometry supervision to Depth CNN + Cross-Attn + GRU
+    # without affecting rollout or ONNX inference.
+    if (
+      terrain_recon_obs_key is not None
+      and terrain_recon_obs_key in obs
+      and terrain_recon_hidden_dim > 0
+    ):
+      self.terrain_recon_dim: int = int(obs[terrain_recon_obs_key].shape[-1])
+      self.terrain_recon_head: nn.Module | None = nn.Sequential(
+        nn.Linear(self.latent_dim, terrain_recon_hidden_dim),
+        nn.ELU(),
+        nn.Linear(terrain_recon_hidden_dim, self.terrain_recon_dim),
+      )
+    else:
+      self.terrain_recon_dim = 0
+      self.terrain_recon_head = None
+
     # Persistent rollout recurrent hidden states: (h_gru, h_est, c_est), each [1, B, H].
     self._h_gru: torch.Tensor | None = None
     self._h_est: torch.Tensor | None = None
@@ -176,6 +196,7 @@ class CReFActorModel(MLPModel):
 
     # Cached diagnostics for loss computation & analysis scripts.
     self.last_vel_pred: torch.Tensor | None = None
+    self.last_terrain_pred: torch.Tensor | None = None
     self.last_highway_gate: torch.Tensor | None = None
 
     # Inference-only rollout cache for repeated 20 Hz depth frames at 50 Hz control.
@@ -552,7 +573,12 @@ class CReFActorModel(MLPModel):
     """Forward pass keeping the policy head and GaussianDistribution in FP32."""
     latent = self.get_latent(obs, masks=masks, hidden_state=hidden_state)
     with torch.amp.autocast(device_type=latent.device.type, enabled=False):
-      mlp_output = self.mlp(latent.float())
+      latent_f32 = latent.float()
+      if masks is not None and self.terrain_recon_head is not None:
+        self.last_terrain_pred = self.terrain_recon_head(latent_f32)
+      else:
+        self.last_terrain_pred = None
+      mlp_output = self.mlp(latent_f32)
       if self.distribution is not None:
         if stochastic_output:
           self.distribution.update(mlp_output)

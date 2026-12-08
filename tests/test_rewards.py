@@ -360,6 +360,7 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "feet_swing_clearance",
     "feet_y_distance",
     "foothold_placement",
+    "foot_edge_contact",
     "base_height",
     "lin_vel_z",
     "ang_vel_xy",
@@ -388,6 +389,14 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.05)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
   assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.15)
+  assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-1.2)
+  assert cfg.rewards["lin_vel_tracking"].params["use_heading_gate"] is True
+  assert load_env_cfg("CReF-G1-Flat").rewards["lin_vel_tracking"].params["use_heading_gate"] is False
+  assert "heading_deviation" in cfg.terminations
+  assert "stalled" in cfg.terminations
+  assert "heading_deviation" not in load_env_cfg("CReF-G1-Full", play=True).terminations
+  assert "stalled" not in load_env_cfg("CReF-G1-Full", play=True).terminations
+  assert "priv_terrain_scan" in cfg.observations
   assert cfg.rewards["foot_slip"].weight == pytest.approx(-1.0)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
@@ -428,3 +437,60 @@ def test_all_table1_rewards_active_and_finite() -> None:
   bh_val = bh_fn(env, **env.reward_manager.get_term_cfg("base_height").params)
   assert torch.isfinite(bh_val).all()
   env.close()
+
+
+def test_heading_gate_and_anti_escape_stall_terminations() -> None:
+  import math
+  from types import SimpleNamespace
+
+  from mjlab.tasks.velocity.mdp import UniformVelocityCommand
+
+  from cref_mjlab.mdp.rewards import lin_vel_tracking_exp
+  from cref_mjlab.mdp.terminations import StallTermination, heading_deviation_exceeded
+
+  class _MockCmd(UniformVelocityCommand):
+    def __init__(self) -> None:
+      self.cfg = SimpleNamespace(heading_command=True)
+      self.vel_command_b = torch.tensor(
+        [[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.0, 0.0, 0.0]]
+      )
+      self.heading_target = torch.zeros(3)
+
+  cmd = _MockCmd()
+  # Env 0: aligned (0 deg), Env 1: turned 90 deg away, Env 2: standing (turned 120 deg -> ignored).
+  robot = SimpleNamespace(
+    data=SimpleNamespace(
+      root_link_lin_vel_b=torch.tensor([[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+      heading_w=torch.tensor([0.0, 0.5 * math.pi, 2.0 * math.pi / 3.0]),
+      root_link_pos_w=torch.tensor([[0.0, 0.0, 0.7], [0.0, 0.0, 0.7], [0.0, 0.0, 0.7]]),
+    )
+  )
+  mock_env = SimpleNamespace(
+    num_envs=3,
+    step_dt=0.02,
+    device="cpu",
+    scene={"robot": robot},
+    command_manager=SimpleNamespace(
+      get_command=lambda name: cmd.command,
+      get_term=lambda name: cmd,
+    ),
+  )
+
+  # Heading-gated lin_vel_tracking: env 0 gets 1.0, env 1 (90 deg off) gets 0.0, env 2 (standing) gets 1.0.
+  rew = lin_vel_tracking_exp(mock_env, use_heading_gate=True)  # type: ignore[arg-type]
+  assert torch.allclose(rew, torch.tensor([1.0, 0.0, 1.0]), atol=1e-5)
+
+  # Heading deviation termination (> 75 deg): only moving env 1 terminates.
+  hd = heading_deviation_exceeded(mock_env, max_heading_error_rad=math.radians(75.0))  # type: ignore[arg-type]
+  assert torch.equal(hd, torch.tensor([False, True, False]))
+
+  # StallTermination over 0.10 s (5 steps): env 0 advances 0.5 m, env 1 stalls, env 2 stands.
+  stall_cfg = SimpleNamespace(
+    params={"command_name": "twist", "min_cmd_speed": 0.3, "window_s": 0.10, "min_displacement_m": 0.20}
+  )
+  stall = StallTermination(stall_cfg, mock_env)  # type: ignore[arg-type]
+  for step in range(5):
+    robot.data.root_link_pos_w[0, 0] = 0.1 * step
+    assert torch.equal(stall(mock_env), torch.tensor([False, False, False]))  # type: ignore[arg-type]
+  robot.data.root_link_pos_w[0, 0] = 0.5
+  assert torch.equal(stall(mock_env), torch.tensor([False, True, False]))  # type: ignore[arg-type]
