@@ -93,7 +93,7 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | :--- | :--- | :--- | :--- |
 | `lin_vel_x` / `lin_vel_y` | `(0.4, 1.0)` / `(0.0, 0.0)` m/s | `(0.0, 1.0)` / `(0.0, 0.0)` m/s | Forward-only (`v_y` inert in Viser GUI; lateral drift penalized by `lin_vel_tracking`) |
 | `ang_vel_z` / `stiffness` | `(-1.0, 1.0)` rad/s / `1.0` | `(-0.5, 0.5)` rad/s / `0.5` | Closed-loop heading control (`heading_command=True`, `rel_heading_envs=1.0`, `rel_forward_envs=0.0`) |
-| `heading` target | Spawn yaw (`axis ± 15°`), resamples `axis ± 15°` | `(-π, π)` rad | Resampled every `(4.0, 8.0) s`; `rel_standing_envs = 0.1` (10% standing) |
+| `heading` target | Spawn yaw (`axis ± 15°`), resamples `axis ± 15°`; `10%` episodes turn-in-place (`vx=0, \|wz\| ∈ [0.3, 1.0]`) | `(-π, π)` rad | Resampled every `(4.0, 8.0) s`; `rel_standing_envs = 0.1` (10% standing) |
 
 ### Terrains & Curriculum
 - **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 4 equal columns** (`0%` flat), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 0`:
@@ -133,10 +133,10 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `orientation` | $\exp(-10 \|r_{xy}^{\text{grav}}\|_2)$ | `1.0` | `1.0` | Exact | Pelvis projected gravity XY L2 norm |
 | `torso_orientation` | $\exp(-(\|r_{xy}^{\text{grav, torso}}\|_2^2 + q_{\text{waist\_yaw}}^2)/0.05)$ | — | `1.0` | G1 Add | Stabilizes G1 3-DoF waist & torso-mounted depth camera (`RPL-mjlab`) |
 | `feet_contact` | $\mathbb{I}_{\text{stand}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | `1.5` | Exact | $u_s = 0.1\text{ m/s}$, 10-step (`0.2 s`) window, 2-step OR `contact_filt` (`\|F_z\| > 1 N`) |
-| `feet_swing_clearance` | $\mathbb{I}_{\text{mov}}\mathbb{I}_{\text{single}}\mathbb{I}(v_{\text{prog}} \ge 0.2)\operatorname{clamp}(z^{\text{sole}} - \max(z^{\text{terr}}, z^{\text{stance}}), 0, h)/h$ | — | `0.5` | G1 Add | Clearance over `foot_pointcloud` `x ∈ [-0.08, 0.20] m` floored at stance sole, `h = 0.10 m` |
+| `feet_swing_clearance` | $\mathbb{I}_{\text{mov}}\mathbb{I}_{\text{single}}\mathbb{I}(v_{\text{prog}} \ge 0.2)\operatorname{clamp}(z^{\text{sole}} - \max(z^{\text{terr}}, z^{\text{stance}}), 0, h)/h$ | — | `0.2` | G1 Add | Clearance over `foot_pointcloud` `x ∈ [-0.08, 0.20] m` floored at stance sole, `h = 0.08 m` |
 | `feet_y_distance` | $\exp(-10 |d_y^{\text{feet}} - 0.24|)$ | `0.1` | `0.1` | G1 Geom | Target `0.27 -> 0.24 m` for G1; yaw-invariant lateral ankle separation |
-| `foothold_placement` | $\frac{1}{\Delta t}\sum_f I_{\text{td}}^f \mathbb{I}(T_{\text{air}}^f \ge 0.20)\mathbb{I}_{\text{alt}}\exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | `0.25` (`dt`-comp.) | G1 Adapt | `s_xz = 0.05 m`, `min_air_time_s = 0.20 s`, alternation gate, center + stance-aware gating (`forward_margin_max = 0.15 m`); `foothold_fcqr` (`-2.0`) in `CReF-G1-FCQR` |
-| `foot_edge_contact` | $\sum_f \mathbb{I}(\|F_z^f\| > 5)\,\text{bad\_ratio}(r=0.12, \Delta z > 0.05)$ | — | `-1.2` | G1 Add | Dense stance overhang penalty (`fcqr_foothold_penalty`) paired with `foothold_placement` (omitted in `CReF-G1-FCQR`) |
+| `foothold_placement` | $\frac{1}{\Delta t}\sum_f I_{\text{td}}^f \mathbb{I}(T_{\text{air}}^f \ge 0.20)\mathbb{I}_{\text{alt}}\exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | `0.25` (`dt`-comp.) | G1 Adapt | `s_xz = 0.03 m`, `min_air_time_s = 0.20 s`, alternation gate, center + stance-aware gating (`forward_margin_max = 0.15 m`); `foothold_fcqr` (`-2.0`) in `CReF-G1-FCQR` |
+| `foot_edge_contact` | $\sum_f \mathbb{I}(\|F_z^f\| > 5)\,\text{bad\_ratio}(r=0.12, \Delta z > 0.05)$ | — | `-3.0` | G1 Add | Dense stance overhang penalty (`fcqr_foothold_penalty`) paired with `foothold_placement` (omitted in `CReF-G1-FCQR`) |
 | `base_height` | $\exp(-((z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.70)^2 / 0.02)$ (Eq. 5) | `0.8` | `0.8` | G1 Geom | Target `0.55 -> 0.70 m` (ankle, `0.735 m` sole) + Gaussian `sigma = 0.02` for crouch headroom; `\|F_z\| > 1 N`, zero-contact fallback `min(feet_z)` |
 | `lin_vel_z` | $v_z^2$ | `-1.0` | `-0.4` | G1 Adapt | Relaxed for continuous step-over-step stair climbing |
 | `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | `-0.05` | Exact | Pelvis roll/pitch angular velocity |
@@ -147,7 +147,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `feet_air_time` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{first}}^f ([0.4 - T_{\text{air}}^f]_+ + 0.5[T_{\text{air}}^f - 0.9]_+)$ | `-2.5` | `-0.75` (`dt`-comp.) | G1 Adapt | Two-sided `[0.4, 0.9] s` deadband, `dt`-compensated impulse, 2-step OR `contact_filt`, `\|\|u_cmd\|\| >= 0.1` |
 | `foot_slip` | $\sum_f \mathbb{I}(\|F^f\| > 5) \|v_{xyz}^f\|$ | `-0.2` | `-1.0` | G1 Adapt | 3D foot speed during `> 5 N` contact; raised to suppress one-leg skating |
 | `foot_impact_acc` | $\sum_f \mathbb{I}(\|F_z^f\| > 1) [\|\dot{v}_z^f\| - a_0]_+$ | `-0.5` | `-0.5` | MuJoCo | Contact-gated; $a_0 = 75.0\text{ m/s}^2$ (`≈ 1.5 m/s` at 50 Hz; already divides by `step_dt`) |
-| `foot_impact_vel` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{td}}^f [v_{\text{imp},z}^f - v_0]_+$ | `-1.5` | `-0.05` (`dt`-comp.) | MuJoCo | Contact-gated pre-impact `max(\|v_{z,t-1}\|, \|v_{z,t}\|)` as `dt`-compensated touchdown impulse, $v_0 = 1.0\text{ m/s}$ |
+| `foot_impact_vel` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{td}}^f [v_{\text{imp},z}^f - v_0]_+$ | `-1.5` | `-0.15` (`dt`-comp.) | MuJoCo | Contact-gated pre-impact `max(\|v_{z,t-1}\|, \|v_{z,t}\|)` as `dt`-compensated touchdown impulse, $v_0 = 0.6\text{ m/s}$ |
 | `dof_pos_limits` | $\sum_j ([q_j^{\min} - q_j]_+ + [q_j - q_j^{\max}]_+)$ | `-10.0` | `-10.0` | Exact | Soft limits (`0.95` factor) on 15 lower-body DoFs |
 | `dof_vel_limits` | $\sum_j [\|\dot{q}_j\| - \dot{q}_j^{\max}]_+$ | `-0.6` | `-0.6` | Exact | Velocity limits from `g1_model.json` on 15 DoFs |
 | `hip_pos` | $\sum_{j \in \mathcal{J}_{\text{hip } x/z}} (q_j - q_j^0)^2$ | `-7.0` | `-1.5` | G1 Adapt | Hip roll & yaw deviation from `q0` |
@@ -158,7 +158,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 - **Windows**: `avg_pool2d` with `7 × 3` cells (`24 cm × 8 cm` center-to-center at `4 cm` stride vs. paper's `24 cm × 10 cm`), requiring full `min_points_per_window = 21` valid hits.
 - **Center-based & stance-aware forward gating**: `mu_local_x >= x_base + min(0.5 * max(v_x_cmd, 0), 0.15) - 1e-4`, where `x_base = max(0, x_stance_local)` when the opposite foot is in contact (else `0.0`), preventing both `+0.12 m` Step `k+1` skipping and same-step (`Step k`) leaking while accommodating tread placement variation.
 - **PCA & Acceptance (Eq. 17–21)**: Centered single-pass covariance with unbiased `n - 1` divisor and closed-form 3×3 symmetric eigensolver (`_sym_eigh_3x3_smallest`), $\rho = \sqrt{\max(\lambda_1, 0)}$. Criteria: $\rho < 0.015\text{ m}$, $|v_{1,z}| > 0.95$, $\mu_z > z_{\text{foot,liftoff}} - 0.55\text{ m}$.
-- **Liftoff / Touchdown Scoring (Eq. 22–23)**: Refreshed **only at liftoff** using 2-step OR `contact_filt` (`|F_z| > 5.0 N`); evaluated at touchdown in the liftoff forward $x$-$z$ plane with `s_xz = 0.05 m`, forward-command gate `v_x_cmd >= 0.1 m/s`, air-time gate `T_air >= 0.20 s`, left-right alternation gate (`td_foot != _last_td_foot`), and `1 / step_dt` compensation so each touchdown is a `dt`-invariant impulse.
+- **Liftoff / Touchdown Scoring (Eq. 22–23)**: Refreshed **only at liftoff** using 2-step OR `contact_filt` (`|F_z| > 5.0 N`); evaluated at touchdown in the liftoff forward $x$-$z$ plane with `s_xz = 0.03 m`, forward-command gate `v_x_cmd >= 0.1 m/s`, air-time gate `T_air >= 0.20 s`, left-right alternation gate (`td_foot != _last_td_foot`), and `1 / step_dt` compensation so each touchdown is a `dt`-invariant impulse.
 - **Playback Debug Viz**: Enabled when `play=True` (Viser `Debug Viz -> foothold_placement`); renders valid liftoff candidates (yellow) and the last `10` completed touchdowns (green = selected candidate, cyan/orange = actual left/right placement).
 
 ---

@@ -61,20 +61,34 @@ def test_terrain_command_locks_heading_to_spawn_and_tile_axis() -> None:
   assert isinstance(term, CReFTerrainVelocityCommand)
 
   # Reset: heading target equals exact spawn yaw (no initial turning arc).
+  torch.manual_seed(0)
   term.reset(torch.arange(n))
   assert torch.allclose(wrap_to_pi(term.heading_target - spawn_yaw), torch.zeros(n), atol=1e-5)
   assert torch.allclose(wrap_to_pi(term.episode_axis - axes), torch.zeros(n), atol=1e-5)
   term._resolve_command(spawn_yaw)
-  moving = ~term.is_standing_env
+  turning = term.is_turn_in_place_env
+  assert 5 <= int(turning.sum()) <= 55  # ~10% of 256 envs
+  assert torch.all(term.command[turning, 0] == 0.0)
+  assert torch.all(term.command[turning, 1] == 0.0)
+  assert torch.all(term.command[turning, 2].abs() >= 0.3 - 1e-6)
+  assert torch.all(term.command[turning, 2].abs() <= 1.0 + 1e-6)
+  assert not bool(term.is_heading_env[turning].any())
+  assert not bool(term.is_standing_env[turning].any())
+
+  moving = (~term.is_standing_env) & (~turning)
   assert torch.all(term.command[moving, 0] >= 0.4) and torch.all(term.command[moving, 0] <= 1.0)
   assert torch.allclose(term.command[moving, 2], torch.zeros(int(moving.sum())), atol=1e-5)
   assert torch.all(term.command[:, 1] == 0.0)
 
-  # Mid-episode resample: heading stays within the jitter band around the episode axis.
+  # Mid-episode resample: heading stays within the jitter band around the episode axis,
+  # while turn-in-place envs remain vx=0 with |wz| in [0.3, 1.0].
   for _ in range(5):
     term._resample_command(torch.arange(n))
+    term._resolve_command(spawn_yaw)
     offset = wrap_to_pi(term.heading_target - axes)
     assert torch.all(offset.abs() <= _JITTER + 1e-5)
+    assert torch.all(term.command[turning, 0] == 0.0)
+    assert torch.all(term.command[turning, 2].abs() >= 0.3 - 1e-6)
 
 
 def test_terrain_command_without_heading_is_plain_forward_command() -> None:

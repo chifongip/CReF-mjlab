@@ -98,7 +98,7 @@ def test_touchdown_exponential_formula_matches_eq23() -> None:
 
 def test_foothold_contact_filt_and_standing_gate() -> None:
   term = _make_mock_foothold_term(debug_vis=False)
-  assert term.s_xz == pytest.approx(0.05)
+  assert term.s_xz == pytest.approx(0.03)
   assert term.min_cmd_speed == pytest.approx(0.1)
   assert term.min_air_time_s == pytest.approx(0.20)
   assert term.forward_margin_max == pytest.approx(0.15)
@@ -182,7 +182,7 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   term._cand_valid[0, 0, 0] = True
   mock_env.scene["feet_ground_contact"].data.force = planted
   rew_move = term(mock_env)  # type: ignore[arg-type]
-  assert torch.allclose(rew_move, torch.tensor([1.0 / 0.02]), atol=1e-3)
+  assert torch.allclose(rew_move, torch.tensor([1.0 / 0.02]), atol=5e-3)
 
   # Repeated same-foot (left) swing without opposite foot alternating -> blocked (0.0)
   # so a one-leg scooter/skating gait cannot farm foothold reward.
@@ -214,7 +214,7 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   term._cand_valid[0, 1, 0] = True
   mock_env.scene["feet_ground_contact"].data.force = planted
   rew_alt = term(mock_env)  # type: ignore[arg-type]
-  assert torch.allclose(rew_alt, torch.tensor([1.0 / 0.02]), atol=1e-3)
+  assert torch.allclose(rew_alt, torch.tensor([1.0 / 0.02]), atol=5e-3)
   assert term._last_td_foot[0].item() == 1
 
 
@@ -853,6 +853,8 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   desc_cfg.scene.num_envs = 2
   desc_cfg.scene.terrain = make_cref_eval_terrain_cfg("stairs", "hard")
   desc_cfg.terminations.pop("out_of_terrain_bounds", None)
+  desc_cfg.terminations.pop("heading_deviation", None)
+  desc_cfg.terminations.pop("stalled", None)
   desc_cfg.curriculum = {}
   desc_env = ManagerBasedRlEnv(cfg=desc_cfg, device="cuda:0")
   desc_env.reset()

@@ -83,6 +83,8 @@ def make_eval_env_and_actor(
     cmd_cfg.ranges.ang_vel_z = (0.0, 0.0)
     cmd_cfg.rel_standing_envs = 0.0
     cmd_cfg.rel_forward_envs = 0.0
+    if hasattr(cmd_cfg, "rel_turn_in_place_envs"):
+      cmd_cfg.rel_turn_in_place_envs = 0.0  # type: ignore[attr-defined]
     cmd_cfg.resampling_time_range = (1e9, 1e9)
 
   raw_env = ManagerBasedRlEnv(cfg=env_cfg, device=device)

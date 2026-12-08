@@ -386,10 +386,10 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.9)
   assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
-  assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.05)
+  assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.03)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
   assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.15)
-  assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-1.2)
+  assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-3.0)
   assert cfg.rewards["lin_vel_tracking"].params["use_heading_gate"] is True
   assert load_env_cfg("CReF-G1-Flat").rewards["lin_vel_tracking"].params["use_heading_gate"] is False
   assert "heading_deviation" in cfg.terminations
@@ -399,11 +399,12 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert "priv_terrain_scan" in cfg.observations
   assert cfg.rewards["foot_slip"].weight == pytest.approx(-1.0)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
-  assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
+  assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.2)
+  assert cfg.rewards["feet_swing_clearance"].params["target_height_m"] == pytest.approx(0.08)
   assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params
   assert cfg.rewards["feet_swing_clearance"].params["min_progress_speed"] == pytest.approx(0.2)
-  assert cfg.rewards["foot_impact_vel"].weight == pytest.approx(-0.05)
-  assert cfg.rewards["foot_impact_vel"].params["v_0"] == pytest.approx(1.0)
+  assert cfg.rewards["foot_impact_vel"].weight == pytest.approx(-0.15)
+  assert cfg.rewards["foot_impact_vel"].params["v_0"] == pytest.approx(0.6)
   assert cfg.rewards["foot_impact_acc"].params["a_0"] == pytest.approx(75.0)
   assert load_env_cfg("CReF-G1-Flat").rewards["ang_vel_tracking"].weight == pytest.approx(2.5)
   assert cfg.rewards["hip_pos"].weight == pytest.approx(-1.5)

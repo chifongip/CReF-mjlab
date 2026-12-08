@@ -132,6 +132,7 @@ class CReFTerrainVelocityCommand(CReFVelocityCommand):
     self.episode_axis = torch.zeros(self.num_envs, device=self.device)
     self._spawn_heading = torch.zeros(self.num_envs, device=self.device)
     self._use_spawn_heading = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+    self.is_turn_in_place_env = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
   def _spawn_heading_from_qpos(self, env_ids: torch.Tensor) -> torch.Tensor:
     # Derived kinematics are stale right after reset events; read orientation from qpos.
@@ -140,33 +141,66 @@ class CReFTerrainVelocityCommand(CReFVelocityCommand):
     return torch.atan2(forward_w[:, 1], forward_w[:, 0])
 
   def reset(self, env_ids: torch.Tensor | slice | None) -> dict[str, float]:
-    if isinstance(env_ids, torch.Tensor) and len(env_ids) > 0 and self.cfg.heading_command:
-      heading = self._spawn_heading_from_qpos(env_ids)
-      self._spawn_heading[env_ids] = heading
-      self.episode_axis[env_ids] = snap_heading_to_tile_axis(heading)
-      self._use_spawn_heading[env_ids] = True
+    if isinstance(env_ids, torch.Tensor) and len(env_ids) > 0:
+      if self.cfg.rel_turn_in_place_envs > 0.0:
+        self.is_turn_in_place_env[env_ids] = (
+          torch.rand(len(env_ids), device=self.device) < self.cfg.rel_turn_in_place_envs
+        )
+      else:
+        self.is_turn_in_place_env[env_ids] = False
+      if self.cfg.heading_command:
+        heading = self._spawn_heading_from_qpos(env_ids)
+        self._spawn_heading[env_ids] = heading
+        self.episode_axis[env_ids] = snap_heading_to_tile_axis(heading)
+        self._use_spawn_heading[env_ids] = True
     return super().reset(env_ids)
 
   def _resample_command(self, env_ids: torch.Tensor) -> None:
     super()._resample_command(env_ids)
-    if not self.cfg.heading_command or len(env_ids) == 0:
+    if len(env_ids) == 0:
       return
-    jitter = torch.empty(len(env_ids), device=self.device).uniform_(
-      -self.cfg.heading_jitter_rad, self.cfg.heading_jitter_rad
-    )
-    target = self.episode_axis[env_ids] + jitter
-    use_spawn = self._use_spawn_heading[env_ids]
-    target = torch.where(use_spawn, self._spawn_heading[env_ids], target)
-    self.heading_target[env_ids] = wrap_to_pi(target)
-    self._use_spawn_heading[env_ids] = False
+    if self.cfg.heading_command:
+      jitter = torch.empty(len(env_ids), device=self.device).uniform_(
+        -self.cfg.heading_jitter_rad, self.cfg.heading_jitter_rad
+      )
+      target = self.episode_axis[env_ids] + jitter
+      use_spawn = self._use_spawn_heading[env_ids]
+      target = torch.where(use_spawn, self._spawn_heading[env_ids], target)
+      self.heading_target[env_ids] = wrap_to_pi(target)
+      self._use_spawn_heading[env_ids] = False
+
+    # Episode-locked in-place turning envs: stay on the flat central spawn pad (vx = vy = 0)
+    # and track a direct yaw-rate command bypassing closed-loop heading_command.
+    lo_wz, hi_wz = self.cfg.ranges.ang_vel_z
+    max_wz = max(abs(lo_wz), abs(hi_wz))
+    turn_ids = env_ids[self.is_turn_in_place_env[env_ids]]
+    if len(turn_ids) > 0 and max_wz >= self.cfg.turn_in_place_min_wz:
+      self.is_standing_env[turn_ids] = False
+      self.is_heading_env[turn_ids] = False
+      self.is_world_env[turn_ids] = False
+      self.vel_command_b[turn_ids, 0] = 0.0
+      self.vel_command_b[turn_ids, 1] = 0.0
+      mag = torch.empty(len(turn_ids), device=self.device).uniform_(
+        self.cfg.turn_in_place_min_wz, max_wz
+      )
+      sign = torch.where(
+        torch.rand(len(turn_ids), device=self.device) < 0.5,
+        -torch.ones_like(mag),
+        torch.ones_like(mag),
+      )
+      self.vel_command_b[turn_ids, 2] = sign * mag
 
 
 @dataclass(kw_only=True)
 class CReFTerrainVelocityCommandCfg(CReFVelocityCommandCfg):
-  """Config for ``CReFTerrainVelocityCommand`` (tile-axis-aligned heading target)."""
+  """Config for ``CReFTerrainVelocityCommand`` (tile-axis-aligned heading + in-place turns)."""
 
   heading_jitter_rad: float = math.radians(15.0)
   """Max heading offset from the episode tile axis at mid-episode resamples."""
+  rel_turn_in_place_envs: float = 0.10
+  """Fraction of episodes assigned to in-place yaw turning (vx = 0, |wz| >= min_wz)."""
+  turn_in_place_min_wz: float = 0.3
+  """Minimum yaw-rate magnitude (rad/s) for in-place turning episodes."""
 
   def build(self, env: ManagerBasedRlEnv) -> CReFTerrainVelocityCommand:
     return CReFTerrainVelocityCommand(self, env)
@@ -177,7 +211,8 @@ def make_cref_terrain_command_cfg() -> CReFTerrainVelocityCommandCfg:
 
   The 0.4 m/s speed floor on moving envs removes low-speed commands where short steps
   track perfectly and stalling at an obstacle costs almost no tracking reward; 10% of
-  envs remain zero-velocity standing envs.
+  episodes practice in-place yaw turning on the central flat pad and 10% of remaining
+  resamples are zero-velocity standing envs.
   """
   return CReFTerrainVelocityCommandCfg(
     entity_name="robot",
@@ -188,6 +223,8 @@ def make_cref_terrain_command_cfg() -> CReFTerrainVelocityCommandCfg:
     heading_command=True,
     heading_control_stiffness=1.0,
     heading_jitter_rad=math.radians(15.0),
+    rel_turn_in_place_envs=0.10,
+    turn_in_place_min_wz=0.3,
     debug_vis=True,
     ranges=UniformVelocityCommandCfg.Ranges(
       lin_vel_x=(0.4, 1.0),
