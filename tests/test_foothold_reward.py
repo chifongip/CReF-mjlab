@@ -100,8 +100,8 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   term = _make_mock_foothold_term(debug_vis=False)
   assert term.s_xz == pytest.approx(0.05)
   assert term.min_cmd_speed == pytest.approx(0.1)
-  assert term.min_air_time_s == pytest.approx(0.25)
-  assert term.forward_margin_max == pytest.approx(0.20)
+  assert term.min_air_time_s == pytest.approx(0.20)
+  assert term.forward_margin_max == pytest.approx(0.15)
   assert term.min_points_per_window == 21
   assert term.recess_margin == pytest.approx(0.55)
   assert term.forward_eps == pytest.approx(1e-4)
@@ -173,16 +173,49 @@ def test_foothold_contact_filt_and_standing_gate() -> None:
   rew_short = term(mock_env)  # type: ignore[arg-type]
   assert torch.allclose(rew_short, torch.zeros(1))
 
-  # Full swing (13 air steps = 0.26 s >= 0.25 s) under forward moving cmd -> dt-compensated
-  # exp(0) / 0.02 = 50.0 on touchdown.
+  # Full swing on left foot (11 air steps = 0.22 s >= 0.20 s) under forward moving cmd ->
+  # dt-compensated exp(0) / 0.02 = 50.0 on touchdown.
   mock_env.scene["feet_ground_contact"].data.force = left_air
-  for _ in range(13):
+  for _ in range(11):
     term(mock_env)  # type: ignore[arg-type]
   term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
   term._cand_valid[0, 0, 0] = True
   mock_env.scene["feet_ground_contact"].data.force = planted
   rew_move = term(mock_env)  # type: ignore[arg-type]
   assert torch.allclose(rew_move, torch.tensor([1.0 / 0.02]), atol=1e-3)
+
+  # Repeated same-foot (left) swing without opposite foot alternating -> blocked (0.0)
+  # so a one-leg scooter/skating gait cannot farm foothold reward.
+  mock_env.scene["feet_ground_contact"].data.force = left_air
+  for _ in range(11):
+    term(mock_env)  # type: ignore[arg-type]
+  term._cand_pos_w[0, 0, 0] = torch.tensor([0.0, 0.20, 0.10])
+  term._cand_valid[0, 0, 0] = True
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  rew_repeat = term(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(rew_repeat, torch.zeros(1))
+
+  # Short micro-tap on right foot (< 0.20 s) must NOT unlock left foot.
+  right_air = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, 0.0]]])
+  mock_env.scene["feet_ground_contact"].data.force = right_air
+  term(mock_env)  # type: ignore[arg-type]
+  term(mock_env)  # type: ignore[arg-type]
+  term._cand_pos_w[0, 1, 0] = torch.tensor([0.0, -0.20, 0.0])
+  term._cand_valid[0, 1, 0] = True
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  assert torch.allclose(term(mock_env), torch.zeros(1))
+  assert term._last_td_foot[0].item() == 0
+
+  # Full swing on opposite (right) foot (>= 0.20 s) alternates and scores full 1.0 / 0.02.
+  mock_env.scene["feet_ground_contact"].data.force = right_air
+  for _ in range(11):
+    term(mock_env)  # type: ignore[arg-type]
+  term._cand_pos_w[0, 1, 0] = torch.tensor([0.0, -0.20, 0.0])
+  term._cand_valid[0, 1, 0] = True
+  mock_env.scene["feet_ground_contact"].data.force = planted
+  rew_alt = term(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(rew_alt, torch.tensor([1.0 / 0.02]), atol=1e-3)
+  assert term._last_td_foot[0].item() == 1
 
 
 def test_box_sum_covariance_matches_reference_two_pass_at_large_offset() -> None:
@@ -682,7 +715,7 @@ def test_stance_aware_gating_on_stairs_gap_takeoff_and_flight() -> None:
 
   # Case 4: Flight fallback — other foot ahead at x=0.30 but NOT in contact -> x_base falls back to 0.0.
   cands_flight = _run_liftoff((0.0, 0.12, 0.0), (0.30, -0.12, 0.0), lambda wx: torch.zeros_like(wx), vx_cmd=0.6, other_in_contact=False)
-  assert cands_flight[:, 0].min().item() == pytest.approx(0.20, abs=1e-4)
+  assert cands_flight[:, 0].min().item() == pytest.approx(0.16, abs=1e-4)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MJLab sim")

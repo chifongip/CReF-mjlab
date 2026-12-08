@@ -310,9 +310,13 @@ def test_feet_swing_clearance_terrain_relative_with_progress_guard() -> None:
   # Env 1 lifts 5 cm above the riser lip -> 0.5; the 0.40 m tread outside the window is ignored.
   robot.data.site_pos_w[1, 0, 2] = 0.25
   assert torch.allclose(term(mock_env), torch.tensor([0.5, 0.5]), atol=1e-6)
-  # Gap pit: all env 0 foot 0 rays miss -> treated as infinitely deep -> saturates at 1.0.
+  # Gap pit: all env 0 foot 0 rays miss -> floored at stance sole height (0.0 m) so
+  # sole_z = 0.05 m earns 0.5 (not free 1.0) and drooping into the pit (-0.05 m) earns 0.0.
   distances[0, :4] = -1.0
-  assert torch.allclose(term(mock_env), torch.tensor([1.0, 0.5]), atol=1e-6)
+  assert torch.allclose(term(mock_env), torch.tensor([0.5, 0.5]), atol=1e-6)
+  robot.data.site_pos_w[0, 0, 2] = -0.05
+  assert torch.allclose(term(mock_env), torch.tensor([0.0, 0.5]), atol=1e-6)
+  robot.data.site_pos_w[0, 0, 2] = 0.05
   distances[0, :4] = 1.0
   # Hovering swing foot (no forward / upward progress) earns nothing.
   robot.data.body_link_lin_vel_w = torch.zeros(2, 2, 3)
@@ -382,8 +386,9 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.05)
-  assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.25)
-  assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.20)
+  assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
+  assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.15)
+  assert cfg.rewards["foot_slip"].weight == pytest.approx(-1.0)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
   assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params

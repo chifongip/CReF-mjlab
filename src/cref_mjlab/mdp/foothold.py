@@ -218,9 +218,9 @@ class FootholdPlacementReward(ManagerTermBase):
     self.recess_margin: float = float(params.get("recess_margin", 0.55))
     self.s_xz: float = float(params.get("s_xz", 0.05))
     self.min_cmd_speed: float = float(params.get("min_cmd_speed", 0.1))
-    self.min_air_time_s: float = float(params.get("min_air_time_s", 0.25))
+    self.min_air_time_s: float = float(params.get("min_air_time_s", 0.20))
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))
-    self.forward_margin_max: float = float(params.get("forward_margin_max", 0.20))
+    self.forward_margin_max: float = float(params.get("forward_margin_max", 0.15))
     self.forward_eps: float = float(params.get("forward_eps", 1e-4))
     self.contact_force_threshold: float = float(
       params.get("contact_force_threshold", 5.0)
@@ -260,6 +260,9 @@ class FootholdPlacementReward(ManagerTermBase):
     )
     self._air_time = torch.zeros(
       self.num_envs, 2, dtype=torch.float32, device=self.device
+    )
+    self._last_td_foot = torch.full(
+      (self.num_envs,), -1, dtype=torch.long, device=self.device
     )
     self._cand_pos_w = torch.zeros(
       self.num_envs, 2, self.num_windows, 3, dtype=torch.float32, device=self.device
@@ -415,6 +418,7 @@ class FootholdPlacementReward(ManagerTermBase):
     self._prev_raw_contact[env_ids] = False
     self._prev_contact[env_ids] = False
     self._air_time[env_ids] = 0.0
+    self._last_td_foot[env_ids] = -1
     self._cand_pos_w[env_ids] = 0.0
     self._cand_valid[env_ids] = False
     self._liftoff_fwd_xy[env_ids, :, 0] = 1.0
@@ -549,11 +553,19 @@ class FootholdPlacementReward(ManagerTermBase):
       assert cmd is not None
       is_forward = cmd[td_env, 0] >= self.min_cmd_speed
       air_time_ok = self._air_time[td_env, td_foot] >= (self.min_air_time_s - 1e-6)
+      # Require left-right alternation across rewarded touchdowns so a one-leg
+      # scooter/skating gait (repeatedly lifting one foot while sliding the other)
+      # cannot farm foothold reward. Only rewarded touchdowns flip _last_td_foot so
+      # sub-threshold chatter taps on the stance foot cannot unlock the same swing foot.
+      alt_ok = self._last_td_foot[td_env] != td_foot
+      rewarded = has_cand & is_forward & air_time_ok & alt_ok
       td_rew = torch.where(
-        has_cand & is_forward & air_time_ok,
+        rewarded,
         torch.exp(-min_dist / self.s_xz),
         torch.zeros_like(min_dist),
       )
+      if torch.any(rewarded):
+        self._last_td_foot[td_env[rewarded]] = td_foot[rewarded]
       self.last_touchdown_dist[td_env, td_foot] = torch.where(
         has_cand, min_dist, torch.zeros_like(min_dist)
       )

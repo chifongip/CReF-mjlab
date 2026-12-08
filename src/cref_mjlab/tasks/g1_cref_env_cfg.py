@@ -307,7 +307,7 @@ def make_g1_cref_env_cfg(
     ),
     "foot_slip": RewardTermCfg(
       func=foot_slip_penalty,
-      weight=-0.2,
+      weight=-1.0,
       params={"sensor_name": "feet_ground_contact", "force_threshold": 5.0},
     ),
     "foot_impact_acc": RewardTermCfg(
@@ -354,8 +354,8 @@ def make_g1_cref_env_cfg(
         "recess_margin": 0.55,
         "s_xz": 0.05,
         "min_cmd_speed": 0.1,
-        "min_air_time_s": 0.25,
-        "forward_margin_max": 0.20,
+        "min_air_time_s": 0.20,
+        "forward_margin_max": 0.15,
         "min_points_per_window": 21,
         "debug_vis": False,
       },

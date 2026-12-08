@@ -286,14 +286,18 @@ class FeetSwingClearanceReward(ManagerTermBase):
     single_contact = in_contact.sum(dim=-1) == 1
     swing = (~in_contact).float()  # [B, 2]
 
-    # Highest terrain point under / just ahead of each foot (misses -> -inf, i.e. pit).
+    # Highest terrain point under / just ahead of each foot, floored at the stance sole
+    # height during single support so gap pits (-1.5 m / misses) and descending stair drops
+    # cannot award free clearance when the swing foot droops below the takeoff level.
     ray_data = env.scene[self.ray_sensor_name].data
     hits_z = ray_data.hit_pos_w[..., 2].view(self.num_envs, 2, self.n_rays)
     dists = ray_data.distances.view(self.num_envs, 2, self.n_rays)
     valid = (dists >= 0.0) & self.window_mask
     terrain_z = torch.where(valid, hits_z, torch.full_like(hits_z, -torch.inf)).amax(dim=-1)
     sole_z = self.robot.data.site_pos_w[:, self.site_ids, 2]  # [B, 2]
-    clearance_m = torch.clamp(sole_z - terrain_z, min=0.0, max=self.target_height_m)
+    stance_z = (sole_z * in_contact.float()).sum(dim=-1, keepdim=True)
+    ref_z = torch.maximum(terrain_z, stance_z)
+    clearance_m = torch.clamp(sole_z - ref_z, min=0.0, max=self.target_height_m)
     clearance = (clearance_m * swing).sum(dim=-1) / self.target_height_m
 
     # Progress guard: swing foot moving forward (along base heading) or upward.
