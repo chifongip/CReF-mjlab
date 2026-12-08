@@ -163,7 +163,7 @@ class CReFSim2SimConfig:
   rl_rate: float = 50.0
   init_steps: int = 250
   max_vx: float = 1.0
-  max_wz: float = 0.5
+  max_wz: float = 1.0
   stick_deadzone: float = 0.05
 
 

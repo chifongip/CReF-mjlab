@@ -36,7 +36,13 @@ def build_actor_from_checkpoint(
   """Construct a CPU CReFActorModel and load weights from a full or playback checkpoint."""
   loaded = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
   state_dict = loaded.get("actor_state_dict", loaded)
-  cleaned = {k.removeprefix("_orig_mod."): v for k, v in state_dict.items()}
+  # Strip torch.compile prefixes and training-only auxiliary terrain reconstruction weights
+  # (unused during deterministic rollout and ONNX inference).
+  cleaned = {
+    k.removeprefix("_orig_mod."): v
+    for k, v in state_dict.items()
+    if not k.removeprefix("_orig_mod.").startswith("terrain_recon_head.")
+  }
 
   dummy_obs = TensorDict(
     {

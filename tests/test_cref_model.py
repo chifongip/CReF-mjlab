@@ -388,3 +388,75 @@ def test_depth_tokenizer_pos_embed_toggle() -> None:
   assert actor_without.depth_tokenizer.pos_embed is None
   act = actor_without(_make_dummy_obs(3), stochastic_output=False)
   assert act.shape == (3, 15)
+
+
+def test_terrain_recon_head_checkpoint_cross_loading_and_onnx_export(tmp_path) -> None:
+  import importlib.util
+  from pathlib import Path
+
+  obs_with = TensorDict(
+    {
+      "proprio": torch.zeros(2, 54, dtype=torch.float32),
+      "depth": torch.zeros(2, 1, 48, 64, dtype=torch.float32),
+      "priv_terrain_scan": torch.zeros(2, 187, dtype=torch.float32),
+    },
+    batch_size=[2],
+  )
+  actor_with = CReFActorModel(
+    obs=obs_with,
+    obs_groups={"actor": ["proprio", "depth"]},
+    obs_set="actor",
+    output_dim=15,
+    hidden_dims=(512, 256, 128),
+    activation="elu",
+    obs_normalization=True,
+    distribution_cfg={
+      "class_name": "GaussianDistribution",
+      "init_std": 1.0,
+      "std_type": "scalar",
+    },
+  )
+  assert actor_with.terrain_recon_head is not None
+  assert actor_with.terrain_recon_dim == 187
+
+  actor_without = CReFActorModel(
+    obs=_make_dummy_obs(2),
+    obs_groups={"actor": ["proprio", "depth"]},
+    obs_set="actor",
+    output_dim=15,
+    hidden_dims=(512, 256, 128),
+    activation="elu",
+    obs_normalization=True,
+    distribution_cfg={
+      "class_name": "GaussianDistribution",
+      "init_std": 1.0,
+      "std_type": "scalar",
+    },
+  )
+  assert actor_without.terrain_recon_head is None
+
+  # Cross-load new checkpoint (with terrain_recon_head) -> inference actor (without head).
+  actor_without.load_state_dict(actor_with.state_dict(), strict=True)
+  # Cross-load legacy checkpoint (without terrain_recon_head) -> new actor (with head).
+  actor_with.load_state_dict(actor_without.state_dict(), strict=True)
+  # Genuine unexpected/missing policy keys must still fail strictly.
+  bad_sd = dict(actor_without.state_dict())
+  bad_sd["bogus_weight"] = torch.zeros(1)
+  with pytest.raises(RuntimeError, match="Unexpected key"):
+    actor_without.load_state_dict(bad_sd, strict=True)
+
+  # Verify scripts/export_onnx.py exports checkpoints containing terrain_recon_head cleanly.
+  ckpt_path = tmp_path / "model_with_recon.pt"
+  onnx_path = tmp_path / "model_with_recon.onnx"
+  torch.save({"actor_state_dict": actor_with.state_dict()}, ckpt_path)
+
+  spec = importlib.util.spec_from_file_location(
+    "export_onnx", Path(__file__).resolve().parents[1] / "scripts" / "export_onnx.py"
+  )
+  assert spec is not None and spec.loader is not None
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  exported_actor = mod.build_actor_from_checkpoint(ckpt_path, ablation="full")
+  assert exported_actor.terrain_recon_head is None
+  mod.export_actor_to_onnx(exported_actor, onnx_path)
+  assert onnx_path.exists()

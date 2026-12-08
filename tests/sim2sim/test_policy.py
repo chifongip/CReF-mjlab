@@ -155,11 +155,11 @@ def test_joystick_combos_and_velocity_clamping(tmp_path: Path) -> None:
   # Forward stick clamped to [0.0, max_vx], negative ly clamped to 0.0, right stick maps to -wz.
   policy.handle_joystick(0, 0.8, 0.5)
   assert policy.lin_vel_x == pytest.approx(0.8)
-  assert policy.ang_vel_z == pytest.approx(-0.25)
+  assert policy.ang_vel_z == pytest.approx(-0.5)
 
   policy.handle_joystick(0, -0.7, -0.4)
   assert policy.lin_vel_x == pytest.approx(0.0)
-  assert policy.ang_vel_z == pytest.approx(0.2)
+  assert policy.ang_vel_z == pytest.approx(0.4)
 
   # Fixed forward speed override (A+up x3 + L1+R1).
   for _ in range(3):

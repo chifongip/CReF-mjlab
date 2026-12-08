@@ -223,7 +223,24 @@ class CReFActorModel(MLPModel):
     strict: bool = True,
     assign: bool = False,
   ):
-    res = super().load_state_dict(state_dict, strict=strict, assign=assign)
+    # Allow seamless cross-loading between checkpoints with and without the training-only
+    # auxiliary terrain_recon_head while keeping strict checking on all policy weights.
+    if strict:
+      filtered = state_dict
+      if self.terrain_recon_head is None:
+        filtered = {k: v for k, v in state_dict.items() if not k.startswith("terrain_recon_head.")}
+      res = super().load_state_dict(filtered, strict=False, assign=assign)
+      bad_missing = [k for k in res.missing_keys if not k.startswith("terrain_recon_head.")]
+      bad_unexpected = [k for k in res.unexpected_keys if not k.startswith("terrain_recon_head.")]
+      if bad_missing or bad_unexpected:
+        msgs = []
+        if bad_missing:
+          msgs.append(f"Missing key(s) in state_dict: {', '.join(repr(k) for k in bad_missing)}")
+        if bad_unexpected:
+          msgs.append(f"Unexpected key(s) in state_dict: {', '.join(repr(k) for k in bad_unexpected)}")
+        raise RuntimeError(f"Error(s) in loading state_dict for {type(self).__name__}:\n\t" + "\n\t".join(msgs))
+    else:
+      res = super().load_state_dict(state_dict, strict=False, assign=assign)
     self.invalidate_rollout_cache()
     if assign:
       first_conv = self.depth_tokenizer.conv[0]

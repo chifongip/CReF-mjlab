@@ -32,7 +32,7 @@ def main() -> None:
   ap.add_argument("--shm-name", default="depth_img_shm", help="POSIX depth shared-memory name")
   ap.add_argument("--rl-rate", type=float, default=50.0, help="Policy control rate in Hz")
   ap.add_argument("--max-vx", type=float, default=1.0, help="Maximum forward speed (m/s)")
-  ap.add_argument("--max-wz", type=float, default=0.5, help="Maximum yaw rate (rad/s)")
+  ap.add_argument("--max-wz", type=float, default=1.0, help="Maximum yaw rate (rad/s)")
   ap.add_argument(
     "--allow-missing-depth",
     action="store_true",
