@@ -216,7 +216,7 @@ class FootholdPlacementReward(ManagerTermBase):
     self.r_th: float = float(params.get("r_th", 0.015))
     self.eta_th: float = float(params.get("eta_th", 0.95))
     self.recess_margin: float = float(params.get("recess_margin", 0.55))
-    self.s_xz: float = float(params.get("s_xz", 0.03))
+    self.s_xz: float = float(params.get("s_xz", 0.04))
     self.min_cmd_speed: float = float(params.get("min_cmd_speed", 0.1))
     self.min_air_time_s: float = float(params.get("min_air_time_s", 0.20))
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))

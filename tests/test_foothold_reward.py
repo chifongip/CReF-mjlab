@@ -98,7 +98,7 @@ def test_touchdown_exponential_formula_matches_eq23() -> None:
 
 def test_foothold_contact_filt_and_standing_gate() -> None:
   term = _make_mock_foothold_term(debug_vis=False)
-  assert term.s_xz == pytest.approx(0.03)
+  assert term.s_xz == pytest.approx(0.04)
   assert term.min_cmd_speed == pytest.approx(0.1)
   assert term.min_air_time_s == pytest.approx(0.20)
   assert term.forward_margin_max == pytest.approx(0.15)

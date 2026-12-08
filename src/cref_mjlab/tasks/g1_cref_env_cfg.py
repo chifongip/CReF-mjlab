@@ -34,6 +34,7 @@ from cref_mjlab.mdp import (
   FootImpactAccReward,
   FootImpactVelReward,
   G1LowerBodyPdActionCfg,
+  SameStepPenalty,
   action_smoothness_l2,
   ang_vel_tracking_exp,
   ang_vel_xy_l2,
@@ -45,6 +46,7 @@ from cref_mjlab.mdp import (
   feet_y_distance_exp,
   foot_slip_penalty,
   hip_pos_l2,
+  hip_yaw_straight_penalty,
   lin_vel_tracking_exp,
   lin_vel_z_l2,
   lower_body_joint_pos_rel,
@@ -275,6 +277,7 @@ def make_g1_cref_env_cfg(
         "command_name": "twist",
         "u_s": 0.1,
         "window_s": 0.2,
+        "max_stance_s": 1.2,
       },
     ),
     "feet_swing_clearance": RewardTermCfg(
@@ -326,7 +329,11 @@ def make_g1_cref_env_cfg(
     "foot_slip": RewardTermCfg(
       func=foot_slip_penalty,
       weight=-1.0,
-      params={"sensor_name": "feet_ground_contact", "force_threshold": 5.0},
+      params={
+        "sensor_name": "feet_ground_contact",
+        "force_threshold": 5.0,
+        "yaw_weight": 0.20,
+      },
     ),
     "foot_impact_acc": RewardTermCfg(
       func=FootImpactAccReward,
@@ -345,7 +352,28 @@ def make_g1_cref_env_cfg(
     "dof_pos_limits": RewardTermCfg(func=dof_pos_limits, weight=-10.0),
     "dof_vel_limits": RewardTermCfg(func=dof_vel_limits, weight=-0.6),
     "hip_pos": RewardTermCfg(func=hip_pos_l2, weight=-1.5),
+    "hip_yaw_straight": RewardTermCfg(
+      func=hip_yaw_straight_penalty,
+      weight=-10.0,
+      params={
+        "command_name": "twist",
+        "deadband_rad": 0.12,
+        "max_cmd_wz": 0.2,
+      },
+    ),
     "ankle_pos": RewardTermCfg(func=ankle_pos_l2, weight=-2.0),
+    "same_step": RewardTermCfg(
+      func=SameStepPenalty,
+      weight=-0.35,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+        "min_overtake_m": 0.12,
+        "min_cmd_vx": 0.3,
+        "min_air_time_s": 0.10,
+        "force_threshold": 5.0,
+      },
+    ),
     "stumble": RewardTermCfg(
       func=stumble_penalty,
       weight=-10.0,
@@ -370,7 +398,7 @@ def make_g1_cref_env_cfg(
         "contact_sensor_name": "feet_ground_contact",
         "command_name": "twist",
         "recess_margin": 0.55,
-        "s_xz": 0.03,
+        "s_xz": 0.04,
         "min_cmd_speed": 0.1,
         "min_air_time_s": 0.20,
         "forward_margin_max": 0.15,

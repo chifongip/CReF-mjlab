@@ -53,8 +53,8 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
         ),
         body_link_ang_vel_w=torch.tensor(
           [
-            [[0.0, 0.0, 2.0]],  # pure yaw -> 0 xy penalty
-            [[1.0, 0.0, 0.0]],  # 1 rad/s roll -> 1.0 xy penalty
+            [[0.0, 0.0, 2.0], [0.0, 0.0, 0.0]],  # torso/foot0 yaw=2 rad/s, foot1=0
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],  # torso/foot0 roll=1 rad/s, yaw=0
           ]
         ),
         joint_pos=torch.tensor([[0.0], [0.5]]),
@@ -104,9 +104,10 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
     },
   )
 
-  # Table I foot slip uses 3D foot speed ||v_xyz^f|| during ||F^f|| > 5 N contact.
+  # Foot slip penalizes linear ||v_xyz|| + 0.20 * |omega_z| during ||F^f|| > 5 N contact.
+  # Env 0 foot 0: linear 2.0 + 0.20 * 2.0 = 2.4; Env 1 foot 0: linear 1.3 + 0.0 = 1.3.
   slip = foot_slip_penalty(mock_env)  # type: ignore[arg-type]
-  assert torch.allclose(slip, torch.tensor([2.0, 1.3]), atol=1e-6)
+  assert torch.allclose(slip, torch.tensor([2.4, 1.3]), atol=1e-6)
 
   # Torso uprightness + waist yaw alignment and torso roll/pitch angular velocity.
   torso_ori = torso_orientation_exp(mock_env, sigma=0.05)  # type: ignore[arg-type]
@@ -375,21 +376,28 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "dof_pos_limits",
     "dof_vel_limits",
     "hip_pos",
+    "hip_yaw_straight",
     "ankle_pos",
+    "same_step",
     "stumble",
   }
   assert set(cfg.rewards.keys()) == expected_terms
   assert cfg.rewards["ang_vel_tracking"].weight == pytest.approx(2.5)
   assert cfg.rewards["base_height"].params["sigma"] == pytest.approx(0.02)
+  assert cfg.rewards["feet_contact"].params["max_stance_s"] == pytest.approx(1.2)
   assert cfg.rewards["feet_air_time"].weight == pytest.approx(-0.75)
   assert cfg.rewards["feet_air_time"].params["threshold_s"] == pytest.approx(0.4)
   assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.9)
   assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
-  assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.03)
+  assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.04)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
   assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.15)
   assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-3.0)
+  assert cfg.rewards["hip_yaw_straight"].weight == pytest.approx(-10.0)
+  assert cfg.rewards["same_step"].weight == pytest.approx(-0.35)
+  assert cfg.rewards["same_step"].params["min_overtake_m"] == pytest.approx(0.12)
+  assert cfg.rewards["foot_slip"].params["yaw_weight"] == pytest.approx(0.20)
   assert cfg.rewards["lin_vel_tracking"].params["use_heading_gate"] is True
   assert load_env_cfg("CReF-G1-Flat").rewards["lin_vel_tracking"].params["use_heading_gate"] is False
   assert "heading_deviation" in cfg.terminations
@@ -495,3 +503,76 @@ def test_heading_gate_and_anti_escape_stall_terminations() -> None:
     assert torch.equal(stall(mock_env), torch.tensor([False, False, False]))  # type: ignore[arg-type]
   robot.data.root_link_pos_w[0, 0] = 0.5
   assert torch.equal(stall(mock_env), torch.tensor([False, True, False]))  # type: ignore[arg-type]
+
+
+def test_anti_pivot_stance_cap_hip_yaw_straight_and_same_step_penalty() -> None:
+  from types import SimpleNamespace
+
+  from cref_mjlab.mdp.rewards import SameStepPenalty, hip_yaw_straight_penalty
+
+  # 1. hip_yaw_straight_penalty: deadband +-0.12 rad when |wz| < 0.2, off when turning.
+  class _Robot:
+    def __init__(self) -> None:
+      self.data = SimpleNamespace(
+        joint_pos=torch.tensor([[0.10, -0.11], [0.32, -0.32], [0.40, -0.40]]),
+        site_pos_w=torch.tensor(
+          [
+            [[0.30, 0.12, 0.0], [0.00, -0.12, 0.0]],  # env 0: overtake +0.30 m -> 0
+            [[0.00, 0.12, 0.0], [0.00, -0.12, 0.0]],  # env 1: same-step 0.00 m -> full 1.0/dt
+            [[0.00, 0.12, 0.0], [0.00, -0.12, 0.0]],  # env 2: turning (vx=0) -> 0
+          ]
+        ),
+        root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 3),
+      )
+
+    def find_joints(self, names, preserve_order=True):
+      del names, preserve_order
+      return [0, 1], ("left_hip_yaw_joint", "right_hip_yaw_joint")
+
+    def find_sites(self, names, preserve_order=True):
+      del names, preserve_order
+      return [0, 1], ("left_foot_center", "right_foot_center")
+
+  cmd = torch.tensor([[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.0, 0.0, 0.8]])
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]] * 3)
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]] * 3)
+  contact = SimpleNamespace(data=SimpleNamespace(force=planted))
+  mock_env = SimpleNamespace(
+    num_envs=3,
+    step_dt=0.02,
+    device="cpu",
+    scene={"robot": _Robot(), "feet_ground_contact": contact},
+    command_manager=SimpleNamespace(get_command=lambda name: cmd),
+  )
+
+  hy = hip_yaw_straight_penalty(mock_env, deadband_rad=0.12, max_cmd_wz=0.2)  # type: ignore[arg-type]
+  assert hy[0].item() == pytest.approx(0.0, abs=1e-6)
+  assert hy[1].item() == pytest.approx(2.0 * (0.32 - 0.12) ** 2, abs=1e-6)
+  assert hy[2].item() == pytest.approx(0.0, abs=1e-6)
+
+  # 2. SameStepPenalty: initial grounded contact -> 6 air steps (0.12 s >= 0.10 s) -> touchdown.
+  ss = SameStepPenalty(SimpleNamespace(params={"min_overtake_m": 0.12, "min_cmd_vx": 0.3}), mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(ss(mock_env), torch.zeros(3))  # type: ignore[arg-type]
+  contact.data.force = left_air
+  for _ in range(6):
+    assert torch.allclose(ss(mock_env), torch.zeros(3))  # type: ignore[arg-type]
+  contact.data.force = planted
+  pen = ss(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(pen, torch.tensor([0.0, 1.0 / 0.02, 0.0]), atol=1e-4)
+
+  # 3. FeetContactReward max_stance_s cap drops credit when one foot stays planted too long,
+  # and does NOT accumulate stance time during standing.
+  fc = FeetContactReward(
+    SimpleNamespace(params={"window_s": 0.02, "max_stance_s": 0.10}), mock_env  # type: ignore[arg-type]
+  )
+  cmd_stand = torch.zeros(3, 3)
+  mock_env.command_manager = SimpleNamespace(get_command=lambda name: cmd_stand)
+  for _ in range(10):  # 0.20 s standing (> 0.10 s) must NOT pre-fill stance timer
+    assert torch.allclose(fc(mock_env), torch.ones(3))  # type: ignore[arg-type]
+  mock_env.command_manager = SimpleNamespace(get_command=lambda name: cmd)
+  contact.data.force = left_air
+  fc(mock_env)  # step 1 (0.02 s, 2-step OR still double-stance)
+  assert torch.allclose(fc(mock_env), torch.ones(3))  # step 2 (0.04 s <= 0.10 s -> single contact)
+  for _ in range(4):  # push foot 1 stance past 0.10 s (0.06, 0.08, 0.10, 0.12 s)
+    res = fc(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(res, torch.zeros(3))

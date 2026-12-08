@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 _DEFAULT_ROBOT = SceneEntityCfg("robot")
 _LOWER_CFG = SceneEntityCfg("robot", joint_names=LOWER_BODY_JOINT_NAMES)
 _HIP_XZ_CFG = SceneEntityCfg("robot", joint_names=HIP_XZ_JOINT_NAMES)
+_HIP_YAW_CFG = SceneEntityCfg(
+  "robot", joint_names=("left_hip_yaw_joint", "right_hip_yaw_joint")
+)
 _ANKLE_X_CFG = SceneEntityCfg("robot", joint_names=ANKLE_X_JOINT_NAMES)
 _FEET_BODY_CFG = SceneEntityCfg(
   "robot", body_names=("left_ankle_roll_link", "right_ankle_roll_link")
@@ -187,6 +190,7 @@ class FeetContactReward(ManagerTermBase):
     self.command_name: str = str(params.get("command_name", "twist"))
     self.u_s: float = float(params.get("u_s", 0.1))
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
+    self.max_stance_s: float = float(params.get("max_stance_s", 1.2))
     window_s: float = float(params.get("window_s", 0.2))
     self.window_steps: int = max(1, round(window_s / env.step_dt))
     self._history = torch.zeros(
@@ -195,6 +199,9 @@ class FeetContactReward(ManagerTermBase):
     self._prev_raw_contact = torch.zeros(
       self.num_envs, 2, dtype=torch.bool, device=self.device
     )
+    self._stance_time = torch.zeros(
+      self.num_envs, 2, dtype=torch.float32, device=self.device
+    )
     self._cursor: int = 0
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
@@ -202,6 +209,7 @@ class FeetContactReward(ManagerTermBase):
       env_ids = slice(None)
     self._history[env_ids] = False
     self._prev_raw_contact[env_ids] = False
+    self._stance_time[env_ids] = 0.0
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
@@ -211,15 +219,28 @@ class FeetContactReward(ManagerTermBase):
     raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
     in_contact = raw_contact | self._prev_raw_contact
     self._prev_raw_contact.copy_(raw_contact)
-    single_contact = in_contact.sum(dim=-1) == 1
+
+    cmd = env.command_manager.get_command(self.command_name)
+    assert cmd is not None
+    is_moving = torch.norm(cmd, dim=-1) >= self.u_s
+    i_stand = (~is_moving).float()
+
+    # Accumulate continuous stance time only during moving/turning commands so standing
+    # does not pre-fill the timer; if either foot stays planted past max_stance_s, stop
+    # awarding single-contact credit (blocks one-foot pivoting during in-place turns).
+    active_contact = in_contact & is_moving.unsqueeze(-1)
+    self._stance_time = torch.where(
+      active_contact,
+      self._stance_time + env.step_dt,
+      torch.zeros_like(self._stance_time),
+    )
+    stance_ok = (self._stance_time <= self.max_stance_s + 1e-6).all(dim=-1)
+    single_contact = (in_contact.sum(dim=-1) == 1) & stance_ok
 
     self._history[:, self._cursor] = single_contact
     self._cursor = (self._cursor + 1) % self.window_steps
     i_single_window = self._history.any(dim=-1).float()
 
-    cmd = env.command_manager.get_command(self.command_name)
-    assert cmd is not None
-    i_stand = (torch.norm(cmd, dim=-1) < self.u_s).float()
     return i_stand + (1.0 - i_stand) * i_single_window
 
 
@@ -470,15 +491,19 @@ def foot_slip_penalty(
   env: ManagerBasedRlEnv,
   sensor_name: str = "feet_ground_contact",
   force_threshold: float = 5.0,
+  yaw_weight: float = 0.20,
   asset_cfg: SceneEntityCfg = _FEET_BODY_CFG,
 ) -> torch.Tensor:
-  """3D foot slip speed ||v_xyz^f|| when contact force ||F^f|| > 5 N (Table I)."""
+  """3D foot linear + yaw-spin slip speed when contact force ||F^f|| > 5 N (Table I + G1 yaw)."""
   asset: Entity = env.scene[asset_cfg.name]
   body_ids = _resolve_entity_ids(
     asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
   )
   vel_xyz = asset.data.body_link_lin_vel_w[:, body_ids, :3]  # [B, 2, 3]
   speed = torch.norm(vel_xyz, dim=-1)
+  if yaw_weight > 0.0:
+    ang_vel_z = asset.data.body_link_ang_vel_w[:, body_ids, 2]
+    speed = speed + yaw_weight * torch.abs(ang_vel_z)
   sensor: ContactSensor = env.scene[sensor_name]
   force = sensor.data.force
   assert force is not None
@@ -624,6 +649,114 @@ def hip_pos_l2(
   assert q0 is not None
   diff = asset.data.joint_pos[:, jnt_ids] - q0[:, jnt_ids]
   return torch.sum(diff * diff, dim=-1)
+
+
+def hip_yaw_straight_penalty(
+  env: ManagerBasedRlEnv,
+  command_name: str = "twist",
+  deadband_rad: float = 0.12,
+  max_cmd_wz: float = 0.2,
+  asset_cfg: SceneEntityCfg = _HIP_YAW_CFG,
+) -> torch.Tensor:
+  """Deadband hip-yaw penalty during straight walking/standing to prevent duck-footed splay.
+
+  Allows natural slight toe-out/toe-in up to ``deadband_rad`` (~7 deg) and turns off
+  during turning commands (``|wz_cmd| >= max_cmd_wz``).
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  jnt_ids = _resolve_entity_ids(
+    asset, asset_cfg, "joint", ("left_hip_yaw_joint", "right_hip_yaw_joint")
+  )
+  q_yaw = asset.data.joint_pos[:, jnt_ids]
+  excess = torch.clamp(torch.abs(q_yaw) - deadband_rad, min=0.0)
+  pen = torch.sum(excess * excess, dim=-1)
+  cmd = env.command_manager.get_command(command_name)
+  assert cmd is not None
+  is_straight = (torch.abs(cmd[:, 2]) < max_cmd_wz).float()
+  return is_straight * pen
+
+
+class SameStepPenalty(ManagerTermBase):
+  """dt-compensated touchdown penalty when a landing foot fails to overtake the stance foot.
+
+  Penalizes same-step stair climbing/descending (both feet landing side-by-side on the
+  same tread) during forward walking (``v_x_cmd >= min_cmd_vx``) while leaving normal
+  alternating strides (overtake ``>= min_overtake_m``), standing, and in-place turning
+  unaffected.
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.command_name: str = str(params.get("command_name", "twist"))
+    self.min_overtake_m: float = float(params.get("min_overtake_m", 0.12))
+    self.min_cmd_vx: float = float(params.get("min_cmd_vx", 0.3))
+    self.min_air_time_s: float = float(params.get("min_air_time_s", 0.10))
+    self.force_threshold: float = float(params.get("force_threshold", 5.0))
+
+    self.robot: Entity = env.scene["robot"]
+    site_ids, _ = self.robot.find_sites(
+      ("left_foot_center", "right_foot_center"), preserve_order=True
+    )
+    self.foot_site_ids = torch.tensor(site_ids, dtype=torch.long, device=self.device)
+    self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._has_ever_contacted = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
+    self._prev_raw_contact[env_ids] = False
+    self._prev_contact[env_ids] = False
+    self._air_time[env_ids] = 0.0
+    self._has_ever_contacted[env_ids] = False
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    sensor: ContactSensor = env.scene[self.sensor_name]
+    force = sensor.data.force
+    assert force is not None
+    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    in_contact = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
+
+    touchdown = ~self._prev_contact & in_contact
+    self._air_time = self._air_time + env.step_dt
+
+    penalty = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+    if torch.any(touchdown):
+      td_env, td_foot = torch.where(touchdown)
+      other_foot = 1 - td_foot
+      other_in_contact = in_contact[td_env, other_foot]
+      air_ok = self._air_time[td_env, td_foot] >= (self.min_air_time_s - 1e-6)
+      ever_ok = self._has_ever_contacted[td_env, td_foot]
+
+      cmd = env.command_manager.get_command(self.command_name)
+      assert cmd is not None
+      fwd_cmd_ok = cmd[td_env, 0] >= self.min_cmd_vx
+
+      foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids, :2]  # [B, 2, 2]
+      delta_xy = foot_pos_w[td_env, td_foot] - foot_pos_w[td_env, other_foot]
+      qw, qx, qy, qz = self.robot.data.root_link_quat_w[td_env].unbind(dim=-1)
+      fwd_xy = torch.stack(
+        [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz)], dim=-1
+      )
+      fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+      overtake = (delta_xy * fwd_xy).sum(dim=-1)
+
+      shortfall = torch.clamp(
+        (self.min_overtake_m - overtake) / self.min_overtake_m, min=0.0, max=1.0
+      )
+      active = other_in_contact & air_ok & ever_ok & fwd_cmd_ok
+      td_pen = torch.where(active, shortfall, torch.zeros_like(shortfall))
+      penalty.index_add_(0, td_env, td_pen)
+
+    self._has_ever_contacted |= in_contact
+    self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
+    self._prev_contact.copy_(in_contact)
+    return penalty / env.step_dt
 
 
 def ankle_pos_l2(
