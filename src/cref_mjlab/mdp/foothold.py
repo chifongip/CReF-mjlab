@@ -222,6 +222,8 @@ class FootholdPlacementReward(ManagerTermBase):
     self.forward_gate_time_s: float = float(params.get("forward_gate_time_s", 0.5))
     self.forward_margin_max: float = float(params.get("forward_margin_max", 0.15))
     self.forward_eps: float = float(params.get("forward_eps", 1e-4))
+    self.climb_bonus_scale: float = float(params.get("climb_bonus_scale", 1.0))
+    self.climb_elev_thresh_m: float = float(params.get("climb_elev_thresh_m", 0.035))
     self.contact_force_threshold: float = float(
       params.get("contact_force_threshold", 5.0)
     )
@@ -274,6 +276,9 @@ class FootholdPlacementReward(ManagerTermBase):
       self.num_envs, 2, 2, dtype=torch.float32, device=self.device
     )
     self._liftoff_fwd_xy[..., 0] = 1.0
+    self._liftoff_z = torch.zeros(
+      self.num_envs, 2, dtype=torch.float32, device=self.device
+    )
     self.last_touchdown_dist = torch.zeros(
       self.num_envs, 2, dtype=torch.float32, device=self.device
     )
@@ -423,6 +428,7 @@ class FootholdPlacementReward(ManagerTermBase):
     self._cand_valid[env_ids] = False
     self._liftoff_fwd_xy[env_ids, :, 0] = 1.0
     self._liftoff_fwd_xy[env_ids, :, 1] = 0.0
+    self._liftoff_z[env_ids] = 0.0
     self.last_touchdown_dist[env_ids] = 0.0
     self._vis_hist_cand_pos[env_ids] = 0.0
     self._vis_hist_actual_pos[env_ids] = 0.0
@@ -474,6 +480,7 @@ class FootholdPlacementReward(ManagerTermBase):
       )
       fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
       self._liftoff_fwd_xy[lo_env, lo_foot] = fwd_xy
+      self._liftoff_z[lo_env, lo_foot] = foot_pos_w[lo_env, lo_foot, 2]
 
       # Express hit positions in yaw-aligned foot-local x/y and keep world z.
       delta_w = sel_hits - sel_fpos.unsqueeze(1)  # [M, N, 3]
@@ -559,9 +566,29 @@ class FootholdPlacementReward(ManagerTermBase):
       # sub-threshold chatter taps on the stance foot cannot unlock the same swing foot.
       alt_ok = self._last_td_foot[td_env] != td_foot
       rewarded = has_cand & is_forward & air_time_ok & alt_ok
+      td_scale = torch.ones_like(min_dist)
+      if self.climb_bonus_scale != 1.0:
+        other_foot = 1 - td_foot
+        other_in_contact = in_contact[td_env, other_foot]
+        td_z = realized[:, 2]
+        stance_z = foot_pos_w[td_env, other_foot, 2]
+        lo_z = self._liftoff_z[td_env, td_foot]
+        # Strictly ascending three-level stride (z_liftoff < z_stance < z_touchdown):
+        # rewards true alternating k -> k+2 stair climbs without firing on flat,
+        # stairs_down, gap, platform, or same-step climbs.
+        step_over_step_climb = (
+          other_in_contact
+          & ((stance_z - lo_z) > self.climb_elev_thresh_m)
+          & ((td_z - stance_z) > self.climb_elev_thresh_m)
+        )
+        td_scale = torch.where(
+          step_over_step_climb,
+          torch.full_like(min_dist, self.climb_bonus_scale),
+          td_scale,
+        )
       td_rew = torch.where(
         rewarded,
-        torch.exp(-min_dist / self.s_xz),
+        td_scale * torch.exp(-min_dist / self.s_xz),
         torch.zeros_like(min_dist),
       )
       if torch.any(rewarded):

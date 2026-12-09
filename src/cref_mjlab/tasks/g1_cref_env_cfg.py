@@ -60,6 +60,7 @@ from cref_mjlab.mdp.commands import make_cref_command_cfg, make_cref_terrain_com
 from cref_mjlab.mdp.curriculums import cref_terrain_levels_vel
 from cref_mjlab.mdp.events import reset_root_state_tile_axis
 from cref_mjlab.mdp.terminations import (
+  ClimbSameStepTermination,
   StallTermination,
   bad_orientation,
   heading_deviation_exceeded,
@@ -296,7 +297,7 @@ def make_g1_cref_env_cfg(
         "flat_target_height_m": 0.04,
         "obstacle_height_thresh_m": 0.02,
         "window_x_min": -0.08,
-        "window_x_max": 0.20,
+        "window_x_max": 0.35,
         "min_progress_speed": 0.2,
         "force_threshold": 1.0,
       },
@@ -376,7 +377,7 @@ def make_g1_cref_env_cfg(
         "command_name": "twist",
         "min_overtake_m": 0.12,
         "stair_min_overtake_m": 0.20,
-        "stair_elev_thresh_m": 0.04,
+        "stair_elev_thresh_m": 0.035,
         "min_cmd_vx": 0.3,
         "min_air_time_s": 0.10,
         "force_threshold": 5.0,
@@ -410,6 +411,8 @@ def make_g1_cref_env_cfg(
         "min_cmd_speed": 0.1,
         "min_air_time_s": 0.20,
         "forward_margin_max": 0.15,
+        "climb_bonus_scale": 3.0,
+        "climb_elev_thresh_m": 0.035,
         "min_points_per_window": 21,
         "debug_vis": False,
       },
@@ -534,6 +537,19 @@ def make_g1_cref_env_cfg(
         "min_displacement_m": 0.35,
       },
     )
+    terminations["climb_same_step"] = TerminationTermCfg(
+      func=ClimbSameStepTermination,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+        "max_count": 3,
+        "stair_min_overtake_m": 0.20,
+        "stair_elev_thresh_m": 0.035,
+        "min_cmd_vx": 0.3,
+        "min_air_time_s": 0.10,
+        "force_threshold": 5.0,
+      },
+    )
     curriculum = {
       "terrain_levels": CurriculumTermCfg(
         func=cref_terrain_levels_vel,
@@ -599,6 +615,7 @@ def make_g1_cref_env_cfg(
     cfg.terminations.pop("out_of_terrain_bounds", None)
     cfg.terminations.pop("heading_deviation", None)
     cfg.terminations.pop("stalled", None)
+    cfg.terminations.pop("climb_same_step", None)
     cfg.curriculum = {}
     if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
       cfg.scene.terrain.terrain_generator.curriculum = False

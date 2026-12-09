@@ -85,7 +85,7 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
   return TerrainEntityCfg(
     terrain_type="generator",
     terrain_generator=generator_cfg,
-    max_init_terrain_level=0,
+    max_init_terrain_level=1,
   )
 
 

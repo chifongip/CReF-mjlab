@@ -393,6 +393,8 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.04)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
   assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.15)
+  assert cfg.rewards["foothold_placement"].params["climb_bonus_scale"] == pytest.approx(3.0)
+  assert cfg.rewards["foothold_placement"].params["climb_elev_thresh_m"] == pytest.approx(0.035)
   assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-3.0)
   assert cfg.rewards["hip_yaw_straight"].weight == pytest.approx(-10.0)
   assert cfg.rewards["orientation"].params["sigma"] == pytest.approx(0.05)
@@ -400,19 +402,24 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["same_step"].weight == pytest.approx(-0.50)
   assert cfg.rewards["same_step"].params["min_overtake_m"] == pytest.approx(0.12)
   assert cfg.rewards["same_step"].params["stair_min_overtake_m"] == pytest.approx(0.20)
+  assert cfg.rewards["same_step"].params["stair_elev_thresh_m"] == pytest.approx(0.035)
   assert cfg.rewards["foot_slip"].params["yaw_weight"] == pytest.approx(0.20)
   assert cfg.rewards["lin_vel_tracking"].params["use_heading_gate"] is True
   assert load_env_cfg("CReF-G1-Flat").rewards["lin_vel_tracking"].params["use_heading_gate"] is False
   assert "heading_deviation" in cfg.terminations
   assert "stalled" in cfg.terminations
+  assert "climb_same_step" in cfg.terminations
   assert "heading_deviation" not in load_env_cfg("CReF-G1-Full", play=True).terminations
   assert "stalled" not in load_env_cfg("CReF-G1-Full", play=True).terminations
+  assert "climb_same_step" not in load_env_cfg("CReF-G1-Full", play=True).terminations
+  assert "climb_same_step" not in load_env_cfg("CReF-G1-Flat").terminations
   assert "priv_terrain_scan" in cfg.observations
   assert cfg.rewards["foot_slip"].weight == pytest.approx(-1.0)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.2)
   assert cfg.rewards["feet_swing_clearance"].params["target_height_m"] == pytest.approx(0.08)
   assert cfg.rewards["feet_swing_clearance"].params["flat_target_height_m"] == pytest.approx(0.04)
+  assert cfg.rewards["feet_swing_clearance"].params["window_x_max"] == pytest.approx(0.35)
   assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params
   assert cfg.rewards["feet_swing_clearance"].params["min_progress_speed"] == pytest.approx(0.2)
   assert cfg.rewards["foot_impact_vel"].weight == pytest.approx(-0.15)
@@ -615,3 +622,137 @@ def test_anti_pivot_stance_cap_hip_yaw_straight_and_same_step_penalty() -> None:
   for _ in range(4):  # push foot 1 stance past 0.10 s (0.06, 0.08, 0.10, 0.12 s)
     res = fc(mock_env)  # type: ignore[arg-type]
   assert torch.allclose(res, torch.zeros(3))
+
+
+def test_climb_same_step_termination_and_step_over_step_bonus() -> None:
+  """Verify ClimbSameStepTermination and strict 3-level step-over-step foothold bonus."""
+  from types import SimpleNamespace
+
+  from cref_mjlab.mdp.foothold import FootholdPlacementReward
+  from cref_mjlab.mdp.terminations import ClimbSameStepTermination
+
+  # 1. ClimbSameStepTermination across 3 envs:
+  #    env 0: flat walking (never climbs -> count stays 0)
+  #    env 1: alternating stair climb k -> k+2 (td_z != stance_z -> count stays 0)
+  #    env 2: same-step stair climb k -> k+1 onto stance's tread -> terminates on 3rd time
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]] * 3)
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]] * 3)
+  contact = SimpleNamespace(data=SimpleNamespace(force=planted))
+  robot = SimpleNamespace(
+    find_sites=lambda names, preserve_order=True: ([0, 1], list(names)),
+    data=SimpleNamespace(
+      root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 3),
+      site_pos_w=torch.zeros(3, 2, 3),
+    ),
+  )
+  cmd_fwd = torch.tensor([[0.6, 0.0, 0.0]] * 3)
+  mock_env = SimpleNamespace(
+    num_envs=3,
+    device="cpu",
+    step_dt=0.02,
+    scene={"robot": robot, "feet_ground_contact": contact},
+    command_manager=SimpleNamespace(get_command=lambda name: cmd_fwd),
+  )
+  term = ClimbSameStepTermination(
+    SimpleNamespace(
+      params={
+        "max_count": 3,
+        "stair_min_overtake_m": 0.20,
+        "stair_elev_thresh_m": 0.035,
+        "min_cmd_vx": 0.3,
+        "min_air_time_s": 0.10,
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+  contact.data.force = planted
+  assert not term(mock_env).any()  # type: ignore[arg-type]
+
+  for step_idx in range(3):
+    z0 = step_idx * 0.20
+    # Liftoff positions
+    robot.data.site_pos_w = torch.tensor(
+      [
+        [[0.0, 0.12, 0.0], [0.0, -0.12, 0.0]],
+        [[0.0, 0.12, z0], [0.30, -0.12, z0 + 0.20]],
+        [[0.0, 0.12, z0], [0.30, -0.12, z0 + 0.20]],
+      ]
+    )
+    contact.data.force = left_air
+    for _ in range(6):
+      assert not term(mock_env).any()  # type: ignore[arg-type]
+    # Touchdown positions: env 0 flat, env 1 alternating k+2, env 2 same-step on k+1
+    robot.data.site_pos_w = torch.tensor(
+      [
+        [[0.10, 0.12, 0.0], [0.0, -0.12, 0.0]],
+        [[0.60, 0.12, z0 + 0.40], [0.30, -0.12, z0 + 0.20]],
+        [[0.35, 0.12, z0 + 0.20], [0.30, -0.12, z0 + 0.20]],
+      ]
+    )
+    contact.data.force = planted
+    done = term(mock_env)  # type: ignore[arg-type]
+    if step_idx < 2:
+      assert not done.any()
+    else:
+      assert torch.equal(done, torch.tensor([False, False, True]))
+
+  term.reset(torch.tensor([2]))
+  assert term._same_step_count[2].item() == 0
+
+  # 2. FootholdPlacementReward climb_bonus_scale=3.0 only boosts strict z_lo < z_st < z_td.
+  xs = torch.arange(15, dtype=torch.float32) * 0.04
+  ys = (torch.arange(5, dtype=torch.float32) - 2.0) * 0.04
+  gx, gy = torch.meshgrid(xs, ys, indexing="xy")
+  offsets = torch.stack([gx.flatten(), gy.flatten(), torch.zeros(gx.numel())], dim=-1)
+  pts = offsets.unsqueeze(0).repeat(3, 2, 1)
+  mock_ray = SimpleNamespace(
+    _local_offsets=offsets,
+    num_rays_per_frame=gx.numel(),
+    data=SimpleNamespace(
+      hit_pos_w=pts,
+      distances=torch.ones(3, 2 * gx.numel()),
+      frame_pos_w=torch.zeros(3, 2, 3),
+      frame_quat_w=torch.tensor([[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]] * 3),
+    ),
+  )
+  fh_env = SimpleNamespace(
+    num_envs=3,
+    device="cpu",
+    step_dt=0.02,
+    scene={"robot": robot, "feet_ground_contact": contact, "foot_pointcloud": mock_ray},
+    command_manager=SimpleNamespace(get_command=lambda name: cmd_fwd),
+  )
+  fh = FootholdPlacementReward(
+    SimpleNamespace(params={"climb_bonus_scale": 3.0, "climb_elev_thresh_m": 0.035, "s_xz": 0.04}),
+    fh_env,  # type: ignore[arg-type]
+  )
+  # Env 0: flat (lo=0, st=0, td=0) -> 1.0x
+  # Env 1: same-step lead (lo=0, st=0, td=0.20) -> 1.0x
+  # Env 2: true alternating climb (lo=0, st=0.20, td=0.40) -> 3.0x
+  robot.data.site_pos_w = torch.tensor(
+    [
+      [[0.0, 0.12, 0.0], [0.0, -0.12, 0.0]],
+      [[0.0, 0.12, 0.0], [0.0, -0.12, 0.0]],
+      [[0.0, 0.12, 0.0], [0.30, -0.12, 0.20]],
+    ]
+  )
+  contact.data.force = planted
+  fh(fh_env)  # type: ignore[arg-type]
+  contact.data.force = left_air
+  for _ in range(11):  # 0.22 s air time (>= 0.20 s)
+    fh(fh_env)  # type: ignore[arg-type]
+  td_pos = torch.tensor(
+    [
+      [[0.30, 0.12, 0.0], [0.0, -0.12, 0.0]],
+      [[0.30, 0.12, 0.20], [0.0, -0.12, 0.0]],
+      [[0.60, 0.12, 0.40], [0.30, -0.12, 0.20]],
+    ]
+  )
+  robot.data.site_pos_w = td_pos
+  # Place exact candidate at each env's left-foot touchdown position so exp(-0/s) == 1.0.
+  fh._cand_valid[:, 0, :] = False
+  fh._cand_valid[:, 0, 0] = True
+  fh._cand_pos_w[:, 0, 0] = td_pos[:, 0]
+  contact.data.force = planted
+  rew = fh(fh_env)  # type: ignore[arg-type]
+  assert torch.allclose(rew, torch.tensor([1.0 / 0.02, 1.0 / 0.02, 3.0 / 0.02]), atol=1e-2)

@@ -10,10 +10,11 @@ from mjlab.entity import Entity
 from mjlab.envs.mdp import bad_orientation, time_out
 from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.sensor import ContactSensor
 from mjlab.tasks.velocity.mdp import UniformVelocityCommand, out_of_terrain_bounds
 from mjlab.utils.lab_api.math import wrap_to_pi
 
-from cref_mjlab.mdp.rewards import _resolve_entity_ids
+from cref_mjlab.mdp.rewards import _resolve_entity_ids, foot_vertical_contact_mask
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -112,7 +113,111 @@ class StallTermination(ManagerTermBase):
     return stalled
 
 
+class ClimbSameStepTermination(ManagerTermBase):
+  """Terminate episodes that repeatedly climb stairs using same-step landings.
+
+  Counts touchdowns where a foot climbs up (> ``stair_elev_thresh_m``) yet lands at
+  the same elevation as the stance foot (``|z_td - z_stance| < stair_elev_thresh_m``)
+  without overtaking by ``stair_min_overtake_m`` during forward walking. Reaching
+  ``max_count`` (default 3) terminates as a failure (``time_out=False``), blocking
+  curriculum promotion and cutting off same-step local optima on low stairs while
+  never firing on flat ground, stairs_down, gaps, in-place turns, or single-step
+  platforms (at most 1 step-up).
+  """
+
+  def __init__(self, cfg: TerminationTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.command_name: str = str(params.get("command_name", "twist"))
+    self.max_count: int = int(params.get("max_count", 3))
+    self.stair_min_overtake_m: float = float(params.get("stair_min_overtake_m", 0.20))
+    self.stair_elev_thresh_m: float = float(params.get("stair_elev_thresh_m", 0.035))
+    self.min_cmd_vx: float = float(params.get("min_cmd_vx", 0.3))
+    self.min_air_time_s: float = float(params.get("min_air_time_s", 0.10))
+    self.force_threshold: float = float(params.get("force_threshold", 5.0))
+
+    self.robot: Entity = env.scene["robot"]
+    site_ids, _ = self.robot.find_sites(
+      ("left_foot_center", "right_foot_center"), preserve_order=True
+    )
+    self.foot_site_ids = torch.tensor(site_ids, dtype=torch.long, device=self.device)
+    self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._liftoff_z = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._has_ever_contacted = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._same_step_count = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
+    self._prev_raw_contact[env_ids] = False
+    self._prev_contact[env_ids] = False
+    self._air_time[env_ids] = 0.0
+    self._liftoff_z[env_ids] = 0.0
+    self._has_ever_contacted[env_ids] = False
+    self._same_step_count[env_ids] = 0
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    sensor: ContactSensor = env.scene[self.sensor_name]
+    force = sensor.data.force
+    assert force is not None
+    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    in_contact = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
+
+    liftoff = self._prev_contact & ~in_contact
+    touchdown = ~self._prev_contact & in_contact
+    self._air_time = self._air_time + env.step_dt
+
+    foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
+    if torch.any(liftoff):
+      self._liftoff_z = torch.where(liftoff, foot_pos_w[..., 2], self._liftoff_z)
+
+    if torch.any(touchdown):
+      td_env, td_foot = torch.where(touchdown)
+      other_foot = 1 - td_foot
+      other_in_contact = in_contact[td_env, other_foot]
+      air_ok = self._air_time[td_env, td_foot] >= (self.min_air_time_s - 1e-6)
+      ever_ok = self._has_ever_contacted[td_env, td_foot]
+
+      cmd = env.command_manager.get_command(self.command_name)
+      assert cmd is not None
+      fwd_cmd_ok = cmd[td_env, 0] >= self.min_cmd_vx
+
+      delta_xy = foot_pos_w[td_env, td_foot, :2] - foot_pos_w[td_env, other_foot, :2]
+      qw, qx, qy, qz = self.robot.data.root_link_quat_w[td_env].unbind(dim=-1)
+      fwd_xy = torch.stack(
+        [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz)], dim=-1
+      )
+      fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+      overtake = (delta_xy * fwd_xy).sum(dim=-1)
+
+      td_z = foot_pos_w[td_env, td_foot, 2]
+      stance_z = foot_pos_w[td_env, other_foot, 2]
+      climbed_same_elev = (
+        (td_z - self._liftoff_z[td_env, td_foot]) > self.stair_elev_thresh_m
+      ) & (torch.abs(td_z - stance_z) < self.stair_elev_thresh_m)
+      is_climb_same_step = (
+        other_in_contact
+        & air_ok
+        & ever_ok
+        & fwd_cmd_ok
+        & climbed_same_elev
+        & (overtake < self.stair_min_overtake_m)
+      )
+      self._same_step_count.index_add_(0, td_env, is_climb_same_step.long())
+
+    self._has_ever_contacted |= in_contact
+    self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
+    self._prev_contact.copy_(in_contact)
+    return self._same_step_count >= self.max_count
+
+
 __all__ = [
+  "ClimbSameStepTermination",
   "StallTermination",
   "bad_orientation",
   "heading_deviation_exceeded",

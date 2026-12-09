@@ -96,7 +96,7 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | `heading` target | Spawn yaw (`axis ± 15°`), resamples `axis ± 15°`; `10%` episodes turn-in-place (`vx=0, \|wz\| ∈ [0.3, 1.0]`) | `(-π, π)` rad | Resampled every `(4.0, 8.0) s`; `rel_standing_envs = 0.1` (10% standing) |
 
 ### Terrains & Curriculum
-- **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 4 equal columns** (`0%` flat), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 0`:
+- **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 4 equal columns** (`0%` flat), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 1`:
   - `stairs_up` (`0.25`): 4-sided recessed pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
   - `stairs_down` (`0.25`): 4-sided raised pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
   - `gap` (`0.25`): 2 concentric square moats (`width ∈ [0.10, 0.75] m`, `1.2 m` landing ring, pit at `z = -1.5 m`).
@@ -119,6 +119,7 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | | `root_height_below_feet` | `time_out = False` | `pelvis_z - min(left_ankle_z, right_ankle_z) < 0.35 m` |
 | | `heading_deviation` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `\|yaw - heading_target\| > 75°` while `\|\|cmd_xy\|\| >= 0.1 m/s` |
 | | `stalled` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): net XY displacement `< 0.35 m` over `3.5 s` while `\|\|cmd_xy\|\| >= 0.3 m/s` |
+| | `climb_same_step` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `>= 3` cumulative climb-up same-elevation touchdowns (`> 3.5 cm` climb, `< 3.5 cm` diff from stance, overtake `< 0.20 m`, `vx_cmd >= 0.3 m/s`); blocks `stairs_up` curriculum promotion via `~fallen` |
 
 ---
 
@@ -135,7 +136,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `feet_contact` | $\mathbb{I}_{\text{stand}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | `1.5` | G1 Adapt | $u_s = 0.1\text{ m/s}$, 10-step (`0.2 s`) window, 2-step OR `contact_filt` (`\|F_z\| > 1 N`), `max_stance_s = 1.2 s` (blocks 1-foot pivoting) |
 | `feet_swing_clearance` | $\mathbb{I}_{\text{mov}}\mathbb{I}_{\text{single}}\mathbb{I}(v_{\text{prog}} \ge 0.2)\operatorname{clamp}((z^{\text{sole}} - \max(z^{\text{terr}}, z^{\text{stance}}))/h_{\text{eff}}, 0, 1)$ | — | `0.2` | G1 Add | Terrain-adaptive clearance: `h = 0.08 m` over rising obstacles (`> stance + 0.02 m`), `0.04 m` on flat/gap/downstairs |
 | `feet_y_distance` | $\exp(-10 |d_y^{\text{feet}} - 0.24|)$ | `0.1` | `0.5` | G1 Adapt | Target `0.27 -> 0.24 m`, weight `0.1 -> 0.5` to prevent feet drifting inward |
-| `foothold_placement` | $\frac{1}{\Delta t}\sum_f I_{\text{td}}^f \mathbb{I}(T_{\text{air}}^f \ge 0.20)\mathbb{I}_{\text{alt}}\exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | `0.25` (`dt`-comp.) | G1 Adapt | `s_xz = 0.04 m`, `min_air_time_s = 0.20 s`, alternation gate, center + stance-aware gating (`forward_margin_max = 0.15 m`); `foothold_fcqr` (`-2.0`) in `CReF-G1-FCQR` |
+| `foothold_placement` | $\frac{1}{\Delta t}\sum_f I_{\text{td}}^f \mathbb{I}(T_{\text{air}}^f \ge 0.20)\mathbb{I}_{\text{alt}}\,\gamma_{\text{climb}}\exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | `0.25` (`dt`-comp.) | G1 Adapt | `s_xz = 0.04 m`, `min_air_time_s = 0.20 s`, alternation gate, `forward_margin_max = 0.15 m`, `climb_bonus_scale = 3.0` on strict $z_{\text{lo}} < z_{\text{st}} < z_{\text{td}}$ (`3.5 cm`); `foothold_fcqr` (`-2.0`) in `CReF-G1-FCQR` |
 | `foot_edge_contact` | $\sum_f \mathbb{I}(\|F_z^f\| > 5)\,\text{bad\_ratio}(r=0.12, \Delta z > 0.05)$ | — | `-3.0` | G1 Add | Dense stance overhang penalty (`fcqr_foothold_penalty`) paired with `foothold_placement` (omitted in `CReF-G1-FCQR`) |
 | `base_height` | $\exp(-((z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.70)^2 / 0.02)$ (Eq. 5) | `0.8` | `0.8` | G1 Geom | Target `0.55 -> 0.70 m` (ankle, `0.735 m` sole) + Gaussian `sigma = 0.02` for crouch headroom; `\|F_z\| > 1 N`, zero-contact fallback `min(feet_z)` |
 | `lin_vel_z` | $v_z^2$ | `-1.0` | `-0.4` | G1 Adapt | Relaxed for continuous step-over-step stair climbing |
@@ -153,7 +154,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `hip_pos` | $\sum_{j \in \mathcal{J}_{\text{hip } x/z}} (q_j - q_j^0)^2$ | `-7.0` | `-1.5` | G1 Adapt | Hip roll & yaw deviation from `q0` |
 | `hip_yaw_straight` | $\mathbb{I}(\|\omega_z^{\text{cmd}}\| < 0.2)\sum_{j \in \text{hip\_yaw}} [\|q_j\| - 0.12]_+^2$ | — | `-10.0` | G1 Add | `±7°` deadband hip-yaw alignment during straight walking/standing (blocks duck-foot splay) |
 | `ankle_pos` | $\sum_{j \in \mathcal{J}_{\text{ank } x}} (q_j - q_j^0)^2$ | `-10.0` | `-2.0` | G1 Adapt | Ankle roll deviation from `q0` |
-| `same_step` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{td}}^f \mathbb{I}_{\text{fwd}}\operatorname{clamp}((d_{\text{req}} - \Delta x_{\text{overtake}})/d_{\text{req}}, 0, 1)$ | — | `-0.50` (`dt`-comp.) | G1 Add | Touchdown penalty: `d_req = 0.20 m` on climb-up same-elevation (`> 4 cm` climb & `< 4 cm` diff from stance), else `0.12 m` |
+| `same_step` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{td}}^f \mathbb{I}_{\text{fwd}}\operatorname{clamp}((d_{\text{req}} - \Delta x_{\text{overtake}})/d_{\text{req}}, 0, 1)$ | — | `-0.50` (`dt`-comp.) | G1 Add | Touchdown penalty: `d_req = 0.20 m` on climb-up same-elevation (`> 3.5 cm` climb & `< 3.5 cm` diff from stance), else `0.12 m` |
 | `stumble` | $\mathbb{I}(\exists f : \|F_{xy}^f\| > 5 \|F_z^f\| \land \|F_{xy}^f\| > 1)$ | `-10.0` | `-10.0` | Exact | Includes `1 N` horizontal noise floor |
 
 ### Terrain-Aware Foothold Placement (`FootholdPlacementReward`, Sec. II.C, Eq. 17–23)

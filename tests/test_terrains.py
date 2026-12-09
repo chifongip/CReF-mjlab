@@ -104,7 +104,7 @@ def test_platform_terrain_height(level: str, expected_height: float) -> None:
 def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
   cfg = make_cref_train_terrain_cfg()
   assert cfg.terrain_generator is not None
-  assert cfg.max_init_terrain_level == 0
+  assert cfg.max_init_terrain_level == 1
   assert "flat" not in cfg.terrain_generator.sub_terrains
   gen = TerrainGenerator(cfg.terrain_generator, device="cpu")
   spec = mujoco.MjSpec()
