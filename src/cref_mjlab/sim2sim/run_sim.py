@@ -69,6 +69,11 @@ def main() -> None:
     action="store_true",
     help="hide the top-right cam_front_depth overlay in the MuJoCo viewer",
   )
+  ap.add_argument(
+    "--no-camera-viz",
+    action="store_true",
+    help="hide the 3D cam_front_depth camera icon and FOV frustum in the MuJoCo viewer",
+  )
   args = ap.parse_args()
 
   config = load_config(args.config)
@@ -78,6 +83,8 @@ def main() -> None:
     config["DOMAIN_ID"] = args.domain_id
   if args.no_depth_overlay:
     config["SHOW_DEPTH_OVERLAY"] = False
+  if args.no_camera_viz:
+    config["SHOW_CAMERA_VIZ"] = False
   config["IMG_SHM_NAME"] = args.shm_name
 
   import mujoco

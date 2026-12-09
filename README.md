@@ -146,8 +146,9 @@ Run the MuJoCo simulator and standalone CReF policy in two terminals (Xbox contr
 ```bash
 # Terminal 1: MuJoCo simulator (spawns on flat ground facing stairs up -> gaps -> stairs down -> platforms)
 ./sim2sim-env.sh sim
-# Or disable gamepad and override spawn:
+# Or disable gamepad, override spawn, or hide the 3D cam_front_depth / depth-overlay visualizations:
 ./sim2sim-env.sh sim --no-joystick --spawn 0 0 0.8
+./sim2sim-env.sh sim --no-camera-viz --no-depth-overlay
 
 # Terminal 2: Standalone 50 Hz CReF recurrent ONNX policy
 ./sim2sim-env.sh policy --model-path /path/to/model_20000.onnx

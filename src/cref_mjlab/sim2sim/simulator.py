@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from threading import Thread
@@ -83,6 +84,68 @@ def depth_to_overlay_rgb(
   return rgb
 
 
+_IDENTITY_MAT = np.eye(3, dtype=np.float64).ravel()
+_ZEROS_3 = np.zeros(3, dtype=np.float64)
+
+
+def _add_scene_line(
+  scene: mujoco.MjvScene,
+  p1: np.ndarray,
+  p2: np.ndarray,
+  width: float,
+  rgba: tuple[float, float, float, float],
+) -> None:
+  """Append a single wireframe line geom to ``scene`` if capacity allows."""
+  if scene.ngeom >= scene.maxgeom:
+    return
+  geom = scene.geoms[scene.ngeom]
+  mujoco.mjv_initGeom(
+    geom,
+    mujoco.mjtGeom.mjGEOM_LINE,
+    _ZEROS_3,
+    _ZEROS_3,
+    _IDENTITY_MAT,
+    np.asarray(rgba, dtype=np.float32),
+  )
+  mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_LINE, width, p1, p2)
+  scene.ngeom += 1
+
+
+def add_camera_frustum_to_scene(
+  scene: mujoco.MjvScene,
+  mj_model: mujoco.MjModel,
+  mj_data: mujoco.MjData,
+  camera_name: str,
+  aspect: float = 64.0 / 48.0,
+  frustum_depth: float = 0.25,
+) -> None:
+  """Draw the exact FOV frustum and optical axis of ``camera_name`` into ``scene``.
+
+  Reads ``mj_data.cam_xpos`` / ``cam_xmat`` and ``mj_model.cam_fovy`` directly so the
+  visualized position and orientation stay 1-to-1 with MuJoCo's depth camera.
+  """
+  cam_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_CAMERA, camera_name)
+  if cam_id < 0 or scene.ngeom + 9 > scene.maxgeom:
+    return
+
+  cpos = mj_data.cam_xpos[cam_id]
+  cmat = mj_data.cam_xmat[cam_id].reshape(3, 3)
+  half_h = frustum_depth * math.tan(math.radians(float(mj_model.cam_fovy[cam_id])) * 0.5)
+  half_w = half_h * aspect
+  corners = [
+    cpos + cmat @ np.array((sx * half_w, sy * half_h, -frustum_depth), dtype=np.float64)
+    for sx, sy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
+  ]
+
+  frustum_rgba = (0.2, 0.95, 0.35, 0.85)
+  for idx in range(4):
+    _add_scene_line(scene, cpos, corners[idx], 2.0, frustum_rgba)
+    _add_scene_line(scene, corners[idx], corners[(idx + 1) % 4], 2.0, frustum_rgba)
+
+  axis_end = cpos + cmat @ np.array((0.0, 0.0, -frustum_depth), dtype=np.float64)
+  _add_scene_line(scene, cpos, axis_end, 2.5, (1.0, 0.35, 0.25, 0.9))
+
+
 class CReFSim2SimSimulator:
   """Runs 200 Hz MuJoCo physics with DDS bridge, elastic band, viewer, and 20 Hz depth server."""
 
@@ -160,6 +223,9 @@ class CReFSim2SimSimulator:
       )
     self.viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = False
     self.viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_PERTFORCE] = True
+    self.viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CAMERA] = bool(
+      self.config.get("SHOW_CAMERA_VIZ", True)
+    )
     if self.config.get("SHOW_DEPTH_OVERLAY", True):
       # Force mjr_overlay to run before mjr_drawPixels so 2D GL state is reset even when
       # both left and right toolbars are hidden.
@@ -212,6 +278,31 @@ class CReFSim2SimSimulator:
       self.mj_data.ctrl = self.torques
     mujoco.mj_step(self.mj_model, self.mj_data)
 
+  def _camera_aspect_ratio(self) -> float:
+    props = self.robot_config.get("cameras", {}).get("props", {})
+    if props.get("if_resize", False):
+      w = float(props.get("resized_width", 64))
+      h = float(props.get("resized_height", 48))
+    else:
+      w = float(props.get("width", 64))
+      h = float(props.get("height", 48))
+    return w / h if h > 0 else 64.0 / 48.0
+
+  def _update_camera_viz(self) -> None:
+    if not self.config.get("SHOW_CAMERA_VIZ", True):
+      return
+    user_scn = getattr(self.viewer, "user_scn", None)
+    if user_scn is None:
+      return
+    aspect = self._camera_aspect_ratio()
+    camera_names = tuple(self.robot_config.get("cameras", {}).get("poses", ()))
+    with self.viewer.lock():
+      user_scn.ngeom = 0
+      for camera_name in camera_names:
+        add_camera_frustum_to_scene(
+          user_scn, self.mj_model, self.mj_data, camera_name, aspect=aspect
+        )
+
   def _update_depth_overlay(self) -> None:
     if not self.config.get("SHOW_DEPTH_OVERLAY", True):
       return
@@ -240,6 +331,7 @@ class CReFSim2SimSimulator:
     while self.viewer.is_running():
       self.sim_step()
       if sim_cnt % viewer_decimation == 0:
+        self._update_camera_viz()
         self._update_depth_overlay()
         self.viewer.sync()
       sim_cnt += 1
@@ -258,6 +350,12 @@ class CReFSim2SimSimulator:
     fps = int(1.0 / self.viewer_dt)
     cam = mujoco.MjvCamera()
     mujoco.mjv_defaultCamera(cam)
+    show_camera_viz = bool(self.config.get("SHOW_CAMERA_VIZ", True))
+    scene_opt = mujoco.MjvOption()
+    mujoco.mjv_defaultOption(scene_opt)
+    scene_opt.flags[mujoco.mjtVisFlag.mjVIS_CAMERA] = show_camera_viz
+    aspect = self._camera_aspect_ratio()
+    camera_names = tuple(self.robot_config.get("cameras", {}).get("poses", ()))
     root_id = self.mj_model.body("torso_link").id
     video = None
     self.logger.info("Video recording thread started (press R in viewer to record).")
@@ -272,7 +370,12 @@ class CReFSim2SimSimulator:
             cam.distance = 3.0
             cam.azimuth = 90.0
             cam.elevation = -20.0
-            renderer.update_scene(self.mj_data, camera=cam)
+            renderer.update_scene(self.mj_data, camera=cam, scene_option=scene_opt)
+            if show_camera_viz:
+              for camera_name in camera_names:
+                add_camera_frustum_to_scene(
+                  renderer.scene, self.mj_model, self.mj_data, camera_name, aspect=aspect
+                )
             video.append_data(renderer.render())
           time.sleep(self.viewer_dt)
     finally:

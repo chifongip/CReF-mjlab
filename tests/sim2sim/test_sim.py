@@ -220,3 +220,53 @@ def test_depth_overlay_rgb_shape_and_range():
   assert rgb_with_vel.shape == (192 + 80, 256, 3) and rgb_with_vel.dtype == np.uint8
   # Text pixels rendered inside the footer (brighter than dark background).
   assert rgb_with_vel[194:-1, 1:-1].max() > 150
+
+
+def test_camera_frustum_matches_training_pose_and_fov(model):
+  pytest.importorskip("unitree_sdk2py")
+  from cref_mjlab.sim2sim.simulator import add_camera_frustum_to_scene
+
+  data = mujoco.MjData(model)
+  g1 = json.loads((ASSET_ROOT / "robots" / "g1" / "g1_model.json").read_text())
+  data.qpos[7:] = np.asarray(g1["standing_joint_position_rad"], dtype=np.float64)
+  mujoco.mj_forward(model, data)
+
+  cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "cam_front_depth")
+  torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+  expected_pos = data.xpos[torso_id] + data.xmat[torso_id].reshape(3, 3) @ np.array(
+    (0.15, 0.06, 0.02), dtype=np.float64
+  )
+  np.testing.assert_allclose(data.cam_xpos[cam_id], expected_pos, atol=1e-6)
+
+  scene = mujoco.MjvScene(model, maxgeom=64)
+  frustum_depth = 0.25
+  aspect = 64.0 / 48.0
+  add_camera_frustum_to_scene(
+    scene, model, data, "cam_front_depth", aspect=aspect, frustum_depth=frustum_depth
+  )
+  # 4 corner rays + 4 far edges + 1 optical axis = 9 lines.
+  assert scene.ngeom == 9
+  for i in range(9):
+    assert scene.geoms[i].type == mujoco.mjtGeom.mjGEOM_LINE
+
+  # Optical axis is the 9th geom: apex at cam_xpos and 50 deg downward pitch along +X.
+  axis_geom = scene.geoms[8]
+  np.testing.assert_allclose(axis_geom.pos, data.cam_xpos[cam_id], atol=1e-5)
+  assert axis_geom.size[2] == pytest.approx(frustum_depth, abs=1e-5)
+  expected_axis = np.array([np.cos(np.radians(50.0)), 0.0, -np.sin(np.radians(50.0))])
+  np.testing.assert_allclose(axis_geom.mat[:, 2], expected_axis, atol=1e-4)
+
+  # Corner ray subtends half-diagonal matching fovy=69 deg and aspect=64/48.
+  corner_geom = scene.geoms[0]
+  np.testing.assert_allclose(corner_geom.pos, data.cam_xpos[cam_id], atol=1e-5)
+  half_h = frustum_depth * np.tan(np.radians(69.0) * 0.5)
+  half_w = half_h * aspect
+  expected_len = float(np.sqrt(frustum_depth**2 + half_w**2 + half_h**2))
+  assert corner_geom.size[2] == pytest.approx(expected_len, abs=1e-5)
+
+  # Capacity guard and unknown camera guard do not overflow or crash.
+  small_scene = mujoco.MjvScene(model, maxgeom=5)
+  add_camera_frustum_to_scene(small_scene, model, data, "cam_front_depth")
+  assert small_scene.ngeom == 0
+  add_camera_frustum_to_scene(scene, model, data, "missing_camera")
+  assert scene.ngeom == 9
