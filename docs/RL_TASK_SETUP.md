@@ -139,7 +139,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `foothold_placement` | $\frac{1}{\Delta t}\sum_f I_{\text{td}}^f \mathbb{I}(T_{\text{air}}^f \ge 0.20)\mathbb{I}_{\text{alt}}\,\gamma_{\text{climb}}\exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | `0.25` (`dt`-comp.) | G1 Adapt | `s_xz = 0.04 m`, `min_air_time_s = 0.20 s`, alternation gate, `forward_margin_max = 0.15 m`, `climb_bonus_scale = 3.0` on strict $z_{\text{lo}} < z_{\text{st}} < z_{\text{td}}$ (`3.5 cm`); `foothold_fcqr` (`-2.0`) in `CReF-G1-FCQR` |
 | `foot_edge_contact` | $\sum_f \mathbb{I}(\|F_z^f\| > 5)\,\text{bad\_ratio}(r=0.12, \Delta z > 0.05)$ | — | `-3.0` | G1 Add | Dense stance overhang penalty (`fcqr_foothold_penalty`) paired with `foothold_placement` (omitted in `CReF-G1-FCQR`) |
 | `base_height` | $\exp(-((z^{\text{base}} - \bar{z}^{\text{supp}}) - 0.70)^2 / 0.02)$ (Eq. 5) | `0.8` | `0.8` | G1 Geom | Target `0.55 -> 0.70 m` (ankle, `0.735 m` sole) + Gaussian `sigma = 0.02` for crouch headroom; `\|F_z\| > 1 N`, zero-contact fallback `min(feet_z)` |
-| `lin_vel_z` | $v_z^2$ | `-1.0` | `-0.4` | G1 Adapt | Relaxed for continuous step-over-step stair climbing |
+| `lin_vel_z` | $v_z^2$ | `-1.0` | `-0.4` (`2.5×` flat) | G1 Adapt | Terrain-adaptive via `terrain_scan`: `-1.0` on flat (`Δz < 4 cm`, no miss), `-0.4` on stairs/gaps/platforms |
 | `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | `-0.05` | Exact | Pelvis roll/pitch angular velocity |
 | `torso_ang_vel_xy` | $\|\omega_{xy}^{\text{torso, body}}\|^2$ | — | `-0.2` | G1 Add | Torso roll/pitch angular velocity damping (`RPL-mjlab`) |
 | `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | `-3e-4` | G1 Adapt | 15 lower-body DoFs; relaxed for leg swing |
@@ -155,6 +155,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `hip_yaw_straight` | $\mathbb{I}(\|\omega_z^{\text{cmd}}\| < 0.2)\sum_{j \in \text{hip\_yaw}} [\|q_j\| - 0.12]_+^2$ | — | `-10.0` | G1 Add | `±7°` deadband hip-yaw alignment during straight walking/standing (blocks duck-foot splay) |
 | `ankle_pos` | $\sum_{j \in \mathcal{J}_{\text{ank } x}} (q_j - q_j^0)^2$ | `-10.0` | `-2.0` | G1 Adapt | Ankle roll deviation from `q0` |
 | `same_step` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{td}}^f \mathbb{I}_{\text{fwd}}\operatorname{clamp}((d_{\text{req}} - \Delta x_{\text{overtake}})/d_{\text{req}}, 0, 1)$ | — | `-0.50` (`dt`-comp.) | G1 Add | Touchdown penalty: `d_req = 0.20 m` on climb-up same-elevation (`> 3.5 cm` climb & `< 3.5 cm` diff from stance), else `0.12 m` |
+| `flat_gait_symmetry` | $\frac{1}{\Delta t}\mathbb{I}_{\text{td}}\mathbb{I}_{\text{flat,fwd}}\big([|\Delta q_{\text{knee}}^{\text{peak}}| - 0.05]_+ + 2[|\Delta T_{\text{air}}| - 0.03]_+\big)$ | — | `-0.25` (`dt`-comp.) | G1 Add | Flat straight-walking left/right swing symmetry penalty; resets memory on obstacles/turns |
 | `stumble` | $\mathbb{I}(\exists f : \|F_{xy}^f\| > 5 \|F_z^f\| \land \|F_{xy}^f\| > 1)$ | `-10.0` | `-10.0` | Exact | Includes `1 N` horizontal noise floor |
 
 ### Terrain-Aware Foothold Placement (`FootholdPlacementReward`, Sec. II.C, Eq. 17–23)

@@ -379,6 +379,7 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "hip_yaw_straight",
     "ankle_pos",
     "same_step",
+    "flat_gait_symmetry",
     "stumble",
   }
   assert set(cfg.rewards.keys()) == expected_terms
@@ -416,6 +417,8 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert "priv_terrain_scan" in cfg.observations
   assert cfg.rewards["foot_slip"].weight == pytest.approx(-1.0)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
+  assert cfg.rewards["lin_vel_z"].params["flat_scale"] == pytest.approx(2.5)
+  assert cfg.rewards["flat_gait_symmetry"].weight == pytest.approx(-0.25)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.2)
   assert cfg.rewards["feet_swing_clearance"].params["target_height_m"] == pytest.approx(0.08)
   assert cfg.rewards["feet_swing_clearance"].params["flat_target_height_m"] == pytest.approx(0.04)
@@ -825,3 +828,89 @@ def test_climb_same_step_termination_and_step_over_step_bonus() -> None:
   contact.data.force = planted
   rew = fh(fh_env)  # type: ignore[arg-type]
   assert torch.allclose(rew, torch.tensor([1.0 / 0.02, 1.0 / 0.02, 3.0 / 0.02]), atol=1e-2)
+
+
+def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
+  """Verify flat-amplified lin_vel_z and obstacle-exempt FlatGaitSymmetryPenalty."""
+  from types import SimpleNamespace
+
+  from cref_mjlab.mdp.rewards import FlatGaitSymmetryPenalty, lin_vel_z_l2
+
+  # 3 envs: env 0 flat, env 1 stairs (dz=0.20), env 2 gap (ray miss).
+  hits_z = torch.zeros(3, 4)
+  hits_z[1, 2:] = 0.20
+  hit_pos_w = torch.stack([torch.zeros(3, 4), torch.zeros(3, 4), hits_z], dim=-1)
+  dists = torch.ones(3, 4)
+  dists[2, 3] = -1.0  # gap miss
+  scan = SimpleNamespace(data=SimpleNamespace(hit_pos_w=hit_pos_w, distances=dists))
+  robot = SimpleNamespace(
+    find_joints=lambda names, preserve_order=True: ([0, 1], list(names)),
+    data=SimpleNamespace(
+      root_link_lin_vel_b=torch.tensor([[0.0, 0.0, 0.5]] * 3),
+      joint_pos=torch.zeros(3, 2),
+    ),
+  )
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]] * 3)
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]] * 3)
+  right_air = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, 0.0]]] * 3)
+  contact = SimpleNamespace(data=SimpleNamespace(force=planted))
+  cmd = torch.tensor([[0.6, 0.0, 0.0]] * 3)
+  mock_env = SimpleNamespace(
+    num_envs=3,
+    device="cpu",
+    step_dt=0.02,
+    scene={"robot": robot, "terrain_scan": scan, "feet_ground_contact": contact},
+    command_manager=SimpleNamespace(get_command=lambda name: cmd),
+  )
+
+  # 1. lin_vel_z_l2: 2.5x on flat (env 0), 1.0x on stairs (env 1) and gap (env 2).
+  vz_pen = lin_vel_z_l2(mock_env, ray_sensor_name="terrain_scan", flat_scale=2.5)  # type: ignore[arg-type]
+  assert torch.allclose(vz_pen, torch.tensor([2.5 * 0.25, 0.25, 0.25]), atol=1e-5)
+
+  # 2. FlatGaitSymmetryPenalty:
+  #    Left swings 0.20 s with peak knee 0.60 rad; right swings 0.30 s with peak knee 1.00 rad.
+  #    Only flat env 0 is penalized; stairs (env 1) and gap (env 2) pay 0.
+  sym = FlatGaitSymmetryPenalty(
+    SimpleNamespace(
+      params={
+        "knee_deadband_rad": 0.05,
+        "air_deadband_s": 0.03,
+        "air_weight": 2.0,
+        "min_air_time_s": 0.15,
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+  contact.data.force = planted
+  assert torch.allclose(sym(mock_env), torch.zeros(3))  # type: ignore[arg-type]
+
+  # Left swing: 10 steps (0.20 s), peak knee = 0.60.
+  contact.data.force = left_air
+  robot.data.joint_pos = torch.tensor([[0.60, 0.20]] * 3)
+  for _ in range(10):
+    assert torch.allclose(sym(mock_env), torch.zeros(3))  # type: ignore[arg-type]
+  contact.data.force = planted
+  assert torch.allclose(sym(mock_env), torch.zeros(3))  # first swing only -> no pair yet
+
+  # Right swing: 15 steps (0.30 s), peak knee = 1.00 -> |dk|=0.40 (>0.05 -> 0.35), |dt|=0.10 (>0.03 -> 0.07).
+  contact.data.force = right_air
+  robot.data.joint_pos = torch.tensor([[0.20, 1.00]] * 3)
+  for _ in range(15):
+    assert torch.allclose(sym(mock_env), torch.zeros(3))  # type: ignore[arg-type]
+  contact.data.force = planted
+  pen = sym(mock_env)  # type: ignore[arg-type]
+  expected_env0 = (0.35 + 2.0 * 0.07) / 0.02
+  assert torch.allclose(pen, torch.tensor([expected_env0, 0.0, 0.0]), atol=1e-3)
+
+  # 3. Obstacle-exit transition: entering non-flat clears history so first flat step after
+  #    an obstacle is not compared against stale swings.
+  scan.data.hit_pos_w[0, 2:, 2] = 0.20  # env 0 briefly enters stairs
+  sym(mock_env)  # type: ignore[arg-type]
+  assert not sym._has_flat_swing[0].any()
+  scan.data.hit_pos_w[0, 2:, 2] = 0.0  # env 0 back on flat
+  contact.data.force = left_air
+  robot.data.joint_pos = torch.tensor([[0.50, 0.20]] * 3)
+  for _ in range(10):
+    sym(mock_env)  # type: ignore[arg-type]
+  contact.data.force = planted
+  assert sym(mock_env)[0].item() == pytest.approx(0.0)  # type: ignore[arg-type]

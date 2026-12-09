@@ -419,13 +419,44 @@ def base_height_exp(
   return torch.exp(-torch.square(rel_h - target_height) / sigma)
 
 
+def _is_flat_terrain(
+  env: ManagerBasedRlEnv,
+  ray_sensor_name: str = "terrain_scan",
+  flat_height_tol: float = 0.04,
+) -> torch.Tensor | None:
+  """Return [B] boolean mask indicating flat local terrain via ``terrain_scan`` rays.
+
+  Returns ``None`` if ``ray_sensor_name`` is absent from ``env.scene`` (e.g., minimal mocks).
+  """
+  try:
+    ray_sensor: RayCastSensor = env.scene[ray_sensor_name]
+  except (KeyError, AttributeError):
+    return None
+  ray_data = ray_sensor.data
+  hits_z = ray_data.hit_pos_w[..., 2]  # [B, N]
+  valid = ray_data.distances >= 0.0  # [B, N]
+  has_miss = (~valid).any(dim=-1)
+  z_max = torch.where(valid, hits_z, torch.full_like(hits_z, -torch.inf)).amax(dim=-1)
+  z_min = torch.where(valid, hits_z, torch.full_like(hits_z, torch.inf)).amin(dim=-1)
+  return (~has_miss) & ((z_max - z_min) < flat_height_tol)
+
+
 def lin_vel_z_l2(
   env: ManagerBasedRlEnv,
+  ray_sensor_name: str | None = "terrain_scan",
+  flat_scale: float = 1.0,
+  flat_height_tol: float = 0.04,
   asset_cfg: SceneEntityCfg = _DEFAULT_ROBOT,
 ) -> torch.Tensor:
-  """Vertical linear velocity squared penalty (Table I)."""
+  """Vertical linear velocity squared penalty with optional flat-ground amplification (Table I)."""
   asset: Entity = env.scene[asset_cfg.name]
-  return torch.square(asset.data.root_link_lin_vel_b[:, 2])
+  vz_sq = torch.square(asset.data.root_link_lin_vel_b[:, 2])
+  if flat_scale != 1.0 and ray_sensor_name is not None:
+    is_flat = _is_flat_terrain(env, ray_sensor_name, flat_height_tol)
+    if is_flat is not None:
+      scale = torch.where(is_flat, torch.full_like(vz_sq, flat_scale), torch.ones_like(vz_sq))
+      return scale * vz_sq
+  return vz_sq
 
 
 def ang_vel_xy_l2(
@@ -804,6 +835,125 @@ class SameStepPenalty(ManagerTermBase):
       self._last_td_pos = torch.where(first_contact.unsqueeze(-1), foot_pos_w, self._last_td_pos)
     self._has_ever_contacted |= in_contact
     self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
+    self._prev_contact.copy_(in_contact)
+    return penalty / env.step_dt
+
+
+class FlatGaitSymmetryPenalty(ManagerTermBase):
+  """dt-compensated touchdown penalty for left-right swing asymmetry during flat straight walking.
+
+  Tracks each foot's peak knee flexion and swing air time during single-leg swings and,
+  on flat straight-walking touchdowns (``is_flat``, ``vx_cmd >= min_cmd_vx``,
+  ``|wz_cmd| < max_cmd_wz``), penalizes excess left-right difference past small natural
+  deadbands. Resets swing memory whenever the robot enters an obstacle (``~is_flat``) or
+  turns so stairs, gaps, platforms, and obstacle-exit transition steps are 100% exempt.
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.ray_sensor_name: str = str(params.get("ray_sensor_name", "terrain_scan"))
+    self.command_name: str = str(params.get("command_name", "twist"))
+    self.flat_height_tol: float = float(params.get("flat_height_tol", 0.04))
+    self.min_cmd_vx: float = float(params.get("min_cmd_vx", 0.3))
+    self.max_cmd_wz: float = float(params.get("max_cmd_wz", 0.2))
+    self.min_air_time_s: float = float(params.get("min_air_time_s", 0.15))
+    self.knee_deadband_rad: float = float(params.get("knee_deadband_rad", 0.05))
+    self.air_deadband_s: float = float(params.get("air_deadband_s", 0.03))
+    self.air_weight: float = float(params.get("air_weight", 2.0))
+    self.force_threshold: float = float(params.get("force_threshold", 5.0))
+
+    self.robot: Entity = env.scene["robot"]
+    knee_ids, _ = self.robot.find_joints(
+      ("left_knee_joint", "right_knee_joint"), preserve_order=True
+    )
+    self.knee_joint_ids = torch.tensor(knee_ids, dtype=torch.long, device=self.device)
+    self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._cur_peak_knee = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._last_peak_knee = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._last_air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._has_flat_swing = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
+    self._prev_raw_contact[env_ids] = False
+    self._prev_contact[env_ids] = False
+    self._air_time[env_ids] = 0.0
+    self._cur_peak_knee[env_ids] = 0.0
+    self._last_peak_knee[env_ids] = 0.0
+    self._last_air_time[env_ids] = 0.0
+    self._has_flat_swing[env_ids] = False
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    sensor: ContactSensor = env.scene[self.sensor_name]
+    force = sensor.data.force
+    assert force is not None
+    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    in_contact = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
+
+    touchdown = ~self._prev_contact & in_contact
+    self._air_time = self._air_time + env.step_dt
+
+    knee_q = self.robot.data.joint_pos[:, self.knee_joint_ids]  # [B, 2]
+    self._cur_peak_knee = torch.where(
+      ~in_contact,
+      torch.maximum(self._cur_peak_knee, knee_q),
+      self._cur_peak_knee,
+    )
+
+    cmd = env.command_manager.get_command(self.command_name)
+    assert cmd is not None
+    is_straight_fwd = (cmd[:, 0] >= self.min_cmd_vx) & (torch.abs(cmd[:, 2]) < self.max_cmd_wz)
+    is_flat = _is_flat_terrain(env, self.ray_sensor_name, self.flat_height_tol)
+    if is_flat is None:
+      is_flat = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+    flat_walk = is_flat & is_straight_fwd
+
+    # Clear swing history when on obstacles or turning so obstacle-exit steps are never
+    # compared against prior stair/gap/platform swings.
+    self._has_flat_swing = self._has_flat_swing & flat_walk.unsqueeze(-1)
+
+    penalty = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+    if torch.any(touchdown):
+      td_env, td_foot = torch.where(touchdown)
+      other_foot = 1 - td_foot
+      air_val = self._air_time[td_env, td_foot]
+      peak_val = self._cur_peak_knee[td_env, td_foot]
+      valid_td = flat_walk[td_env] & (air_val >= (self.min_air_time_s - 1e-6))
+
+      # Compare against the other foot's last flat swing if available.
+      both_ready = valid_td & self._has_flat_swing[td_env, other_foot]
+      knee_diff = torch.clamp(
+        torch.abs(peak_val - self._last_peak_knee[td_env, other_foot]) - self.knee_deadband_rad,
+        min=0.0,
+      )
+      air_diff = torch.clamp(
+        torch.abs(air_val - self._last_air_time[td_env, other_foot]) - self.air_deadband_s,
+        min=0.0,
+      )
+      td_pen = torch.where(
+        both_ready, knee_diff + self.air_weight * air_diff, torch.zeros_like(knee_diff)
+      )
+      penalty.index_add_(0, td_env, td_pen)
+
+      # Record this foot's flat swing stats for the next opposite-foot touchdown.
+      if torch.any(valid_td):
+        v_env = td_env[valid_td]
+        v_foot = td_foot[valid_td]
+        self._last_peak_knee[v_env, v_foot] = peak_val[valid_td]
+        self._last_air_time[v_env, v_foot] = air_val[valid_td]
+        self._has_flat_swing[v_env, v_foot] = True
+
+    self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
+    self._cur_peak_knee = torch.where(
+      in_contact, torch.zeros_like(self._cur_peak_knee), self._cur_peak_knee
+    )
     self._prev_contact.copy_(in_contact)
     return penalty / env.step_dt
 
