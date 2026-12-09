@@ -119,7 +119,7 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | | `root_height_below_feet` | `time_out = False` | `pelvis_z - min(left_ankle_z, right_ankle_z) < 0.35 m` |
 | | `heading_deviation` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `\|yaw - heading_target\| > 75°` while `\|\|cmd_xy\|\| >= 0.1 m/s` |
 | | `stalled` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): net XY displacement `< 0.35 m` over `3.5 s` while `\|\|cmd_xy\|\| >= 0.3 m/s` |
-| | `climb_same_step` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `>= 3` cumulative climb-up same-elevation touchdowns (`> 3.5 cm` climb, `< 3.5 cm` diff from stance, overtake `< 0.20 m`, `vx_cmd >= 0.3 m/s`); blocks `stairs_up` curriculum promotion via `~fallen` |
+| | `climb_same_step` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `>= 3` cumulative climb-up same-elevation touchdowns (`> 3.5 cm` climb from own last touchdown, `< 3.5 cm` diff from other foot's stance/last touchdown, overtake `< 0.20 m`, `vx_cmd >= 0.3 m/s`); blocks `stairs_up` curriculum promotion via `~fallen` and prevents hop-swap / bunny-hop evasion |
 
 ---
 

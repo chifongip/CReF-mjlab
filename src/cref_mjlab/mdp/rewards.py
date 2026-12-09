@@ -722,7 +722,7 @@ class SameStepPenalty(ManagerTermBase):
     self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
-    self._liftoff_z = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._last_td_pos = torch.zeros(self.num_envs, 2, 3, dtype=torch.float32, device=self.device)
     self._has_ever_contacted = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
@@ -731,7 +731,7 @@ class SameStepPenalty(ManagerTermBase):
     self._prev_raw_contact[env_ids] = False
     self._prev_contact[env_ids] = False
     self._air_time[env_ids] = 0.0
-    self._liftoff_z[env_ids] = 0.0
+    self._last_td_pos[env_ids] = 0.0
     self._has_ever_contacted[env_ids] = False
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
@@ -743,13 +743,10 @@ class SameStepPenalty(ManagerTermBase):
     in_contact = raw_contact | self._prev_raw_contact
     self._prev_raw_contact.copy_(raw_contact)
 
-    liftoff = self._prev_contact & ~in_contact
     touchdown = ~self._prev_contact & in_contact
     self._air_time = self._air_time + env.step_dt
 
     foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
-    if torch.any(liftoff):
-      self._liftoff_z = torch.where(liftoff, foot_pos_w[..., 2], self._liftoff_z)
 
     penalty = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
     if torch.any(touchdown):
@@ -757,13 +754,23 @@ class SameStepPenalty(ManagerTermBase):
       other_foot = 1 - td_foot
       other_in_contact = in_contact[td_env, other_foot]
       air_ok = self._air_time[td_env, td_foot] >= (self.min_air_time_s - 1e-6)
-      ever_ok = self._has_ever_contacted[td_env, td_foot]
+      ever_ok = self._has_ever_contacted[td_env, td_foot] & self._has_ever_contacted[
+        td_env, other_foot
+      ]
 
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None
       fwd_cmd_ok = cmd[td_env, 0] >= self.min_cmd_vx
 
-      delta_xy = foot_pos_w[td_env, td_foot, :2] - foot_pos_w[td_env, other_foot, :2]
+      # Use current stance position when the other foot is planted (catching double-support
+      # and simultaneous bunny-hops), or fall back to its last landed foothold when airborne
+      # (blocking 20 ms pre-touchdown hop-swap evasion).
+      other_ref_pos = torch.where(
+        other_in_contact.unsqueeze(-1),
+        foot_pos_w[td_env, other_foot],
+        self._last_td_pos[td_env, other_foot],
+      )
+      delta_xy = foot_pos_w[td_env, td_foot, :2] - other_ref_pos[:, :2]
       qw, qx, qy, qz = self.robot.data.root_link_quat_w[td_env].unbind(dim=-1)
       fwd_xy = torch.stack(
         [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz)], dim=-1
@@ -772,13 +779,14 @@ class SameStepPenalty(ManagerTermBase):
       overtake = (delta_xy * fwd_xy).sum(dim=-1)
 
       # When a foot climbs up (> stair_elev_thresh_m) yet lands at the same elevation as
-      # the stance foot, require stair_min_overtake_m (0.20 m) so staggering two feet on
-      # the same 30 cm tread cannot bypass the penalty, without affecting flat/gap/downstairs.
+      # the other foot's reference foothold, require stair_min_overtake_m (0.20 m) so
+      # staggering on a 30 cm tread cannot bypass the penalty, without affecting flat/gap/down.
       td_z = foot_pos_w[td_env, td_foot, 2]
-      stance_z = foot_pos_w[td_env, other_foot, 2]
-      climbed_same_elev = (
-        (td_z - self._liftoff_z[td_env, td_foot]) > self.stair_elev_thresh_m
-      ) & (torch.abs(td_z - stance_z) < self.stair_elev_thresh_m)
+      own_prev_z = self._last_td_pos[td_env, td_foot, 2]
+      other_ref_z = other_ref_pos[:, 2]
+      climbed_same_elev = ((td_z - own_prev_z) > self.stair_elev_thresh_m) & (
+        torch.abs(td_z - other_ref_z) < self.stair_elev_thresh_m
+      )
       req_overtake = torch.where(
         climbed_same_elev,
         torch.full_like(overtake, self.stair_min_overtake_m),
@@ -786,10 +794,14 @@ class SameStepPenalty(ManagerTermBase):
       )
 
       shortfall = torch.clamp((req_overtake - overtake) / req_overtake, min=0.0, max=1.0)
-      active = other_in_contact & air_ok & ever_ok & fwd_cmd_ok
+      active = air_ok & ever_ok & fwd_cmd_ok
       td_pen = torch.where(active, shortfall, torch.zeros_like(shortfall))
       penalty.index_add_(0, td_env, td_pen)
+      self._last_td_pos[td_env, td_foot] = foot_pos_w[td_env, td_foot]
 
+    first_contact = in_contact & ~self._has_ever_contacted
+    if torch.any(first_contact):
+      self._last_td_pos = torch.where(first_contact.unsqueeze(-1), foot_pos_w, self._last_td_pos)
     self._has_ever_contacted |= in_contact
     self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
     self._prev_contact.copy_(in_contact)

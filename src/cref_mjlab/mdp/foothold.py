@@ -276,8 +276,11 @@ class FootholdPlacementReward(ManagerTermBase):
       self.num_envs, 2, 2, dtype=torch.float32, device=self.device
     )
     self._liftoff_fwd_xy[..., 0] = 1.0
-    self._liftoff_z = torch.zeros(
+    self._last_td_z = torch.zeros(
       self.num_envs, 2, dtype=torch.float32, device=self.device
+    )
+    self._has_last_td = torch.zeros(
+      self.num_envs, 2, dtype=torch.bool, device=self.device
     )
     self.last_touchdown_dist = torch.zeros(
       self.num_envs, 2, dtype=torch.float32, device=self.device
@@ -428,7 +431,8 @@ class FootholdPlacementReward(ManagerTermBase):
     self._cand_valid[env_ids] = False
     self._liftoff_fwd_xy[env_ids, :, 0] = 1.0
     self._liftoff_fwd_xy[env_ids, :, 1] = 0.0
-    self._liftoff_z[env_ids] = 0.0
+    self._last_td_z[env_ids] = 0.0
+    self._has_last_td[env_ids] = False
     self.last_touchdown_dist[env_ids] = 0.0
     self._vis_hist_cand_pos[env_ids] = 0.0
     self._vis_hist_actual_pos[env_ids] = 0.0
@@ -480,7 +484,6 @@ class FootholdPlacementReward(ManagerTermBase):
       )
       fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
       self._liftoff_fwd_xy[lo_env, lo_foot] = fwd_xy
-      self._liftoff_z[lo_env, lo_foot] = foot_pos_w[lo_env, lo_foot, 2]
 
       # Express hit positions in yaw-aligned foot-local x/y and keep world z.
       delta_w = sel_hits - sel_fpos.unsqueeze(1)  # [M, N, 3]
@@ -571,21 +574,27 @@ class FootholdPlacementReward(ManagerTermBase):
         other_foot = 1 - td_foot
         other_in_contact = in_contact[td_env, other_foot]
         td_z = realized[:, 2]
-        stance_z = foot_pos_w[td_env, other_foot, 2]
-        lo_z = self._liftoff_z[td_env, td_foot]
-        # Strictly ascending three-level stride (z_liftoff < z_stance < z_touchdown):
+        other_ref_z = torch.where(
+          other_in_contact,
+          foot_pos_w[td_env, other_foot, 2],
+          self._last_td_z[td_env, other_foot],
+        )
+        own_prev_z = self._last_td_z[td_env, td_foot]
+        has_both = self._has_last_td[td_env, td_foot] & self._has_last_td[td_env, other_foot]
+        # Strictly ascending three-level stride (z_own_prev < z_other_ref < z_touchdown):
         # rewards true alternating k -> k+2 stair climbs without firing on flat,
-        # stairs_down, gap, platform, or same-step climbs.
+        # stairs_down, gap, platform, or same-step climbs (even with brief flight).
         step_over_step_climb = (
-          other_in_contact
-          & ((stance_z - lo_z) > self.climb_elev_thresh_m)
-          & ((td_z - stance_z) > self.climb_elev_thresh_m)
+          has_both
+          & ((other_ref_z - own_prev_z) > self.climb_elev_thresh_m)
+          & ((td_z - other_ref_z) > self.climb_elev_thresh_m)
         )
         td_scale = torch.where(
           step_over_step_climb,
           torch.full_like(min_dist, self.climb_bonus_scale),
           td_scale,
         )
+      self._last_td_z[td_env, td_foot] = realized[:, 2]
       td_rew = torch.where(
         rewarded,
         td_scale * torch.exp(-min_dist / self.s_xz),
@@ -598,6 +607,10 @@ class FootholdPlacementReward(ManagerTermBase):
       )
       reward.index_add_(0, td_env, td_rew)
 
+    first_contact = in_contact & ~self._has_last_td
+    if torch.any(first_contact):
+      self._last_td_z = torch.where(first_contact, foot_pos_w[..., 2], self._last_td_z)
+    self._has_last_td |= in_contact
     self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
     self._prev_contact.copy_(in_contact)
     # Divide by step_dt so touchdown foothold placement is a dt-invariant impulse under

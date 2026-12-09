@@ -629,6 +629,7 @@ def test_climb_same_step_termination_and_step_over_step_bonus() -> None:
   from types import SimpleNamespace
 
   from cref_mjlab.mdp.foothold import FootholdPlacementReward
+  from cref_mjlab.mdp.rewards import SameStepPenalty
   from cref_mjlab.mdp.terminations import ClimbSameStepTermination
 
   # 1. ClimbSameStepTermination across 3 envs:
@@ -698,6 +699,74 @@ def test_climb_same_step_termination_and_step_over_step_bonus() -> None:
 
   term.reset(torch.tensor([2]))
   assert term._same_step_count[2].item() == 0
+
+  # 1b. Hop-swap evasion (other foot lifts off 20 ms early -> other_in_contact=False)
+  # and simultaneous two-foot bunny-hop onto the same higher tread must BOTH be caught.
+  both_air = torch.zeros(3, 2, 3)
+  right_air = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, 0.0]]] * 3)
+  term_hop = ClimbSameStepTermination(
+    SimpleNamespace(
+      params={
+        "max_count": 1,
+        "stair_min_overtake_m": 0.20,
+        "stair_elev_thresh_m": 0.035,
+        "min_cmd_vx": 0.3,
+        "min_air_time_s": 0.10,
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+  ss_hop = SameStepPenalty(
+    SimpleNamespace(
+      params={
+        "min_overtake_m": 0.12,
+        "stair_min_overtake_m": 0.20,
+        "stair_elev_thresh_m": 0.035,
+        "min_cmd_vx": 0.3,
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+  # Spawn: env 0 flat, env 1 hop-swap (R planted on 0.20, L on 0.00), env 2 bunny-hop (both on 0.00).
+  robot.data.site_pos_w = torch.tensor(
+    [
+      [[0.0, 0.12, 0.0], [0.0, -0.12, 0.0]],
+      [[0.0, 0.12, 0.0], [0.30, -0.12, 0.20]],
+      [[0.0, 0.12, 0.0], [0.0, -0.12, 0.0]],
+    ]
+  )
+  contact.data.force = planted
+  term_hop(mock_env)  # type: ignore[arg-type]
+  ss_hop(mock_env)  # type: ignore[arg-type]
+  # Swing phase: env 0 & 1 lift left foot; env 2 lifts both feet (bunny-hop).
+  swing_force = torch.stack([left_air[0], left_air[1], both_air[2]], dim=0)
+  contact.data.force = swing_force
+  for _ in range(5):
+    term_hop(mock_env)  # type: ignore[arg-type]
+    ss_hop(mock_env)  # type: ignore[arg-type]
+  # One frame before touchdown, env 1 lifts its right stance foot 3 cm (hop-swap exploit!).
+  contact.data.force = torch.stack([left_air[0], both_air[1], both_air[2]], dim=0)
+  term_hop(mock_env)  # type: ignore[arg-type]
+  ss_hop(mock_env)  # type: ignore[arg-type]
+  contact.data.force = torch.stack([left_air[0], both_air[1], both_air[2]], dim=0)
+  term_hop(mock_env)  # type: ignore[arg-type]
+  ss_hop(mock_env)  # type: ignore[arg-type]
+  # Touchdown: env 0 flat step, env 1 L lands on 0.20 (+0.08 overtake) while R is airborne at 0.23,
+  # env 2 both feet land together on 0.20 (bunny-hop).
+  robot.data.site_pos_w = torch.tensor(
+    [
+      [[0.25, 0.12, 0.0], [0.0, -0.12, 0.0]],
+      [[0.38, 0.12, 0.20], [0.30, -0.12, 0.23]],
+      [[0.30, 0.12, 0.20], [0.30, -0.12, 0.20]],
+    ]
+  )
+  contact.data.force = torch.stack([planted[0], right_air[1], planted[2]], dim=0)
+  done_hop = term_hop(mock_env)  # type: ignore[arg-type]
+  pen_hop = ss_hop(mock_env)  # type: ignore[arg-type]
+  assert torch.equal(done_hop, torch.tensor([False, True, True]))
+  assert pen_hop[0].item() == pytest.approx(0.0)
+  assert pen_hop[1].item() == pytest.approx((0.12 / 0.20) / 0.02, rel=1e-3)
+  assert pen_hop[2].item() == pytest.approx(2.0 / 0.02, rel=1e-3)
 
   # 2. FootholdPlacementReward climb_bonus_scale=3.0 only boosts strict z_lo < z_st < z_td.
   xs = torch.arange(15, dtype=torch.float32) * 0.04
