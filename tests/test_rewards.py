@@ -395,8 +395,11 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.15)
   assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-3.0)
   assert cfg.rewards["hip_yaw_straight"].weight == pytest.approx(-10.0)
-  assert cfg.rewards["same_step"].weight == pytest.approx(-0.35)
+  assert cfg.rewards["orientation"].params["sigma"] == pytest.approx(0.05)
+  assert cfg.rewards["feet_y_distance"].weight == pytest.approx(0.5)
+  assert cfg.rewards["same_step"].weight == pytest.approx(-0.50)
   assert cfg.rewards["same_step"].params["min_overtake_m"] == pytest.approx(0.12)
+  assert cfg.rewards["same_step"].params["stair_min_overtake_m"] == pytest.approx(0.20)
   assert cfg.rewards["foot_slip"].params["yaw_weight"] == pytest.approx(0.20)
   assert cfg.rewards["lin_vel_tracking"].params["use_heading_gate"] is True
   assert load_env_cfg("CReF-G1-Flat").rewards["lin_vel_tracking"].params["use_heading_gate"] is False
@@ -409,6 +412,7 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.2)
   assert cfg.rewards["feet_swing_clearance"].params["target_height_m"] == pytest.approx(0.08)
+  assert cfg.rewards["feet_swing_clearance"].params["flat_target_height_m"] == pytest.approx(0.04)
   assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params
   assert cfg.rewards["feet_swing_clearance"].params["min_progress_speed"] == pytest.approx(0.2)
   assert cfg.rewards["foot_impact_vel"].weight == pytest.approx(-0.15)
@@ -559,6 +563,41 @@ def test_anti_pivot_stance_cap_hip_yaw_straight_and_same_step_penalty() -> None:
   contact.data.force = planted
   pen = ss(mock_env)  # type: ignore[arg-type]
   assert torch.allclose(pen, torch.tensor([0.0, 1.0 / 0.02, 0.0]), atol=1e-4)
+
+  # 2b. SameStepPenalty staggered climb-up: climbing +0.20 m onto the SAME elevation as stance
+  # foot with 0.14 m stagger (< 0.20 m stair_min_overtake_m) must be penalized, whereas flat
+  # 0.14 m overtake (>= 0.12 m) and platform 0.25 m climb-up overtake (>= 0.20 m) pay 0.
+  ss_climb = SameStepPenalty(
+    SimpleNamespace(
+      params={"min_overtake_m": 0.12, "stair_min_overtake_m": 0.20, "stair_elev_thresh_m": 0.04, "min_cmd_vx": 0.3}
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+  robot_inst = mock_env.scene["robot"]
+  cmd_fwd = torch.tensor([[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.6, 0.0, 0.0]])
+  mock_env.command_manager = SimpleNamespace(get_command=lambda name: cmd_fwd)
+  robot_inst.data.site_pos_w = torch.tensor(
+    [
+      [[0.00, 0.12, 0.00], [0.00, -0.12, 0.00]],
+      [[0.00, 0.12, 0.00], [0.00, -0.12, 0.20]],
+      [[0.00, 0.12, 0.00], [0.00, -0.12, 0.20]],
+    ]
+  )
+  contact.data.force = planted
+  ss_climb(mock_env)  # type: ignore[arg-type]
+  contact.data.force = left_air
+  for _ in range(6):
+    ss_climb(mock_env)  # type: ignore[arg-type]
+  robot_inst.data.site_pos_w = torch.tensor(
+    [
+      [[0.14, 0.12, 0.00], [0.00, -0.12, 0.00]],
+      [[0.14, 0.12, 0.20], [0.00, -0.12, 0.20]],
+      [[0.25, 0.12, 0.20], [0.00, -0.12, 0.20]],
+    ]
+  )
+  contact.data.force = planted
+  pen_climb = ss_climb(mock_env)  # type: ignore[arg-type]
+  assert torch.allclose(pen_climb, torch.tensor([0.0, (0.06 / 0.20) / 0.02, 0.0]), atol=1e-4)
 
   # 3. FeetContactReward max_stance_s cap drops credit when one foot stays planted too long,
   # and does NOT accumulate stance time during standing.

@@ -131,12 +131,13 @@ def ang_vel_tracking_exp(
 
 def orientation_exp(
   env: ManagerBasedRlEnv,
+  sigma: float = 0.05,
   asset_cfg: SceneEntityCfg = _DEFAULT_ROBOT,
 ) -> torch.Tensor:
-  """Upright orientation reward: exp(-10 * ||r_xy^grav||_2) (Table I)."""
+  """Upright orientation reward: exp(-||r_xy^grav||_2^2 / sigma) (Table I L2 G1 adapt)."""
   asset: Entity = env.scene[asset_cfg.name]
   r_xy = asset.data.projected_gravity_b[:, :2]
-  return torch.exp(-10.0 * torch.norm(r_xy, dim=-1))
+  return torch.exp(-torch.sum(torch.square(r_xy), dim=-1) / sigma)
 
 
 def torso_orientation_exp(
@@ -271,13 +272,19 @@ class FeetSwingClearanceReward(ManagerTermBase):
     self.command_name: str = str(params.get("command_name", "twist"))
     self.ray_sensor_name: str = str(params.get("ray_sensor_name", "foot_pointcloud"))
     self.u_s: float = float(params.get("u_s", 0.1))
-    self.target_height_m: float = float(params.get("target_height_m", 0.10))
+    self.target_height_m: float = float(params.get("target_height_m", 0.08))
+    self.flat_target_height_m: float = float(
+      params.get("flat_target_height_m", self.target_height_m)
+    )
+    self.obstacle_height_thresh_m: float = float(
+      params.get("obstacle_height_thresh_m", 0.02)
+    )
     self.window_x_min: float = float(params.get("window_x_min", -0.08))
     self.window_x_max: float = float(params.get("window_x_max", 0.20))
     self.min_progress_speed: float = float(params.get("min_progress_speed", 0.2))
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
-    if self.target_height_m <= 0.0:
-      raise ValueError("target_height_m must be strictly positive.")
+    if self.target_height_m <= 0.0 or self.flat_target_height_m <= 0.0:
+      raise ValueError("target_height_m and flat_target_height_m must be strictly positive.")
     if self.window_x_max < self.window_x_min:
       raise ValueError("window_x_max must be >= window_x_min.")
     self.robot: Entity = env.scene["robot"]
@@ -332,8 +339,18 @@ class FeetSwingClearanceReward(ManagerTermBase):
     sole_z = self.robot.data.site_pos_w[:, self.site_ids, 2]  # [B, 2]
     stance_z = (sole_z * in_contact.float()).sum(dim=-1, keepdim=True)
     ref_z = torch.maximum(terrain_z, stance_z)
-    clearance_m = torch.clamp(sole_z - ref_z, min=0.0, max=self.target_height_m)
-    clearance = (clearance_m * swing).sum(dim=-1) / self.target_height_m
+    # Adaptive clearance target: use full target_height_m when an obstacle rises ahead
+    # (stairs_up / platform step-up), and lower flat_target_height_m on flat / stairs_down / gap.
+    obstacle_ahead = terrain_z > (stance_z + self.obstacle_height_thresh_m)
+    eff_target = torch.where(
+      obstacle_ahead,
+      torch.full_like(ref_z, self.target_height_m),
+      torch.full_like(ref_z, self.flat_target_height_m),
+    )
+    clearance_m = torch.clamp(sole_z - ref_z, min=0.0)
+    clearance = (torch.minimum(clearance_m / eff_target, torch.ones_like(clearance_m)) * swing).sum(
+      dim=-1
+    )
 
     # Progress guard: swing foot moving forward (along base heading) or upward.
     qw, qx, qy, qz = self.robot.data.root_link_quat_w.unbind(dim=-1)
@@ -691,6 +708,8 @@ class SameStepPenalty(ManagerTermBase):
     self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
     self.command_name: str = str(params.get("command_name", "twist"))
     self.min_overtake_m: float = float(params.get("min_overtake_m", 0.12))
+    self.stair_min_overtake_m: float = float(params.get("stair_min_overtake_m", 0.20))
+    self.stair_elev_thresh_m: float = float(params.get("stair_elev_thresh_m", 0.04))
     self.min_cmd_vx: float = float(params.get("min_cmd_vx", 0.3))
     self.min_air_time_s: float = float(params.get("min_air_time_s", 0.10))
     self.force_threshold: float = float(params.get("force_threshold", 5.0))
@@ -703,6 +722,7 @@ class SameStepPenalty(ManagerTermBase):
     self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._liftoff_z = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._has_ever_contacted = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
@@ -711,6 +731,7 @@ class SameStepPenalty(ManagerTermBase):
     self._prev_raw_contact[env_ids] = False
     self._prev_contact[env_ids] = False
     self._air_time[env_ids] = 0.0
+    self._liftoff_z[env_ids] = 0.0
     self._has_ever_contacted[env_ids] = False
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
@@ -722,8 +743,13 @@ class SameStepPenalty(ManagerTermBase):
     in_contact = raw_contact | self._prev_raw_contact
     self._prev_raw_contact.copy_(raw_contact)
 
+    liftoff = self._prev_contact & ~in_contact
     touchdown = ~self._prev_contact & in_contact
     self._air_time = self._air_time + env.step_dt
+
+    foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
+    if torch.any(liftoff):
+      self._liftoff_z = torch.where(liftoff, foot_pos_w[..., 2], self._liftoff_z)
 
     penalty = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
     if torch.any(touchdown):
@@ -737,8 +763,7 @@ class SameStepPenalty(ManagerTermBase):
       assert cmd is not None
       fwd_cmd_ok = cmd[td_env, 0] >= self.min_cmd_vx
 
-      foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids, :2]  # [B, 2, 2]
-      delta_xy = foot_pos_w[td_env, td_foot] - foot_pos_w[td_env, other_foot]
+      delta_xy = foot_pos_w[td_env, td_foot, :2] - foot_pos_w[td_env, other_foot, :2]
       qw, qx, qy, qz = self.robot.data.root_link_quat_w[td_env].unbind(dim=-1)
       fwd_xy = torch.stack(
         [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz)], dim=-1
@@ -746,9 +771,21 @@ class SameStepPenalty(ManagerTermBase):
       fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
       overtake = (delta_xy * fwd_xy).sum(dim=-1)
 
-      shortfall = torch.clamp(
-        (self.min_overtake_m - overtake) / self.min_overtake_m, min=0.0, max=1.0
+      # When a foot climbs up (> stair_elev_thresh_m) yet lands at the same elevation as
+      # the stance foot, require stair_min_overtake_m (0.20 m) so staggering two feet on
+      # the same 30 cm tread cannot bypass the penalty, without affecting flat/gap/downstairs.
+      td_z = foot_pos_w[td_env, td_foot, 2]
+      stance_z = foot_pos_w[td_env, other_foot, 2]
+      climbed_same_elev = (
+        (td_z - self._liftoff_z[td_env, td_foot]) > self.stair_elev_thresh_m
+      ) & (torch.abs(td_z - stance_z) < self.stair_elev_thresh_m)
+      req_overtake = torch.where(
+        climbed_same_elev,
+        torch.full_like(overtake, self.stair_min_overtake_m),
+        torch.full_like(overtake, self.min_overtake_m),
       )
+
+      shortfall = torch.clamp((req_overtake - overtake) / req_overtake, min=0.0, max=1.0)
       active = other_in_contact & air_ok & ever_ok & fwd_cmd_ok
       td_pen = torch.where(active, shortfall, torch.zeros_like(shortfall))
       penalty.index_add_(0, td_env, td_pen)
