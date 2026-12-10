@@ -143,7 +143,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `lin_vel_z` | $v_z^2$ | `-1.0` | `-0.4` (`2.5×` flat) | G1 Adapt | Terrain-adaptive via `terrain_scan`: `-1.0` on flat (`Δz < 4 cm`, no miss), `-0.4` on stairs/gaps/platforms |
 | `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | `-0.05` | Exact | Pelvis roll/pitch angular velocity |
 | `torso_ang_vel_xy` | $\|\omega_{xy}^{\text{torso, body}}\|^2$ | — | `-0.2` | G1 Add | Torso roll/pitch angular velocity damping (`RPL-mjlab`) |
-| `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | `-3e-4` (`3×` flat) | G1 Adapt | 15 lower-body DoFs; terrain-adaptive via `terrain_scan`: `-9e-4` on flat (suppresses high-stepping), `-3e-4` on obstacles |
+| `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | `-3e-4` | G1 Adapt | 15 lower-body DoFs; relaxed globally (`flat_scale = 1.0`) so flat in-place turning and early swing exploration are not suppressed |
 | `action_rate` | $\|a_t - a_{t-1}\|^2$ | `-0.01` | `-0.01` | Exact | First difference of raw policy actions |
 | `action_smoothness` | $\|a_t - 2a_{t-1} + a_{t-2}\|^2$ | `-0.01` | `-0.01` | Exact | Second difference of raw policy actions |
 | `feet_air_time` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{first}}^f ([0.4 - T_{\text{air}}^f]_+ + 0.5[T_{\text{air}}^f - 0.9]_+)$ | `-2.5` | `-0.75` (`dt`-comp.) | G1 Adapt | Two-sided `[0.4, 0.9] s` deadband, `dt`-compensated impulse, 2-step OR `contact_filt`, `\|\|u_cmd\|\| >= 0.1` |

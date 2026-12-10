@@ -331,7 +331,7 @@ def make_g1_cref_env_cfg(
       params={
         "asset_cfg": SceneEntityCfg("robot", joint_names=tuple(G1_MODEL["lower_body_joint_names"])),
         "ray_sensor_name": "terrain_scan",
-        "flat_scale": 3.0,
+        "flat_scale": 1.0,
         "flat_height_tol": 0.04,
       },
     ),
