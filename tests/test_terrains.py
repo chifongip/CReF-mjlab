@@ -106,10 +106,12 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
   assert cfg.terrain_generator is not None
   assert cfg.max_init_terrain_level == 1
   assert "flat" in cfg.terrain_generator.sub_terrains
+  assert "slope_up" in cfg.terrain_generator.sub_terrains
+  assert "slope_down" in cfg.terrain_generator.sub_terrains
   gen = TerrainGenerator(cfg.terrain_generator, device="cpu")
   spec = mujoco.MjSpec()
   gen.compile(spec)
-  assert gen.terrain_origins.shape == (10, 5, 3)
+  assert gen.terrain_origins.shape == (10, 7, 3)
 
   model = spec.compile()
   data = mujoco.MjData(model)
@@ -199,6 +201,26 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
     assert o_flat[2] == pytest.approx(0.0, abs=1e-4)
     assert _raycast_z(model, data, o_flat[0], o_flat[1]) == pytest.approx(0.0, abs=1e-4)
     assert _raycast_z(model, data, o_flat[0] + 3.0, o_flat[1]) == pytest.approx(0.0, abs=1e-4)
+
+  # col 5 (slope_up) and col 6 (slope_down): smooth 4-sided pyramid ramps (2 deg at row 0, 15 deg at row 9).
+  import math
+
+  for row, angle_deg in ((0, 2.0), (9, 15.0)):
+    peak = 3.0 * math.tan(math.radians(angle_deg))
+    o_su = gen.terrain_origins[row, 5]
+    assert o_su[2] == pytest.approx(-peak, abs=1e-4)
+    assert _raycast_z(model, data, o_su[0], o_su[1]) == pytest.approx(-peak, abs=1e-4)
+    o_sd = gen.terrain_origins[row, 6]
+    assert o_sd[2] == pytest.approx(peak, abs=1e-4)
+    assert _raycast_z(model, data, o_sd[0], o_sd[1]) == pytest.approx(peak, abs=1e-4)
+    for dx, dy in cardinals:
+      # Midpoint of 3.0 m ramp is at r = 1.0 + 1.5 = 2.5 m from center -> z = +-0.5 * peak.
+      assert _raycast_z(model, data, o_su[0] + 2.5 * dx, o_su[1] + 2.5 * dy) == pytest.approx(
+        -0.5 * peak, abs=1e-3
+      )
+      assert _raycast_z(model, data, o_sd[0] + 2.5 * dx, o_sd[1] + 2.5 * dy) == pytest.approx(
+        0.5 * peak, abs=1e-3
+      )
 
 
 def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:

@@ -96,12 +96,14 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | `heading` target | Spawn yaw (`axis ± 15°`), resamples `axis ± 15°`; `10%` episodes turn-in-place (`vx=0, \|wz\| ∈ [0.3, 1.0]`); `flat` column splits moving resamples `50/50` straight vs. free curved (`vx ∈ [0.4, 1.0], wz ∈ [-1.0, 1.0]`, `is_heading_env=False`) | `(-π, π)` rad | Resampled every `(4.0, 8.0) s`; `rel_standing_envs = 0.1` (10% standing) |
 
 ### Terrains & Curriculum
-- **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 5 equal columns** (`20%` each), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 1`:
-  - `stairs_up` (`0.20`): 4-sided recessed pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
-  - `stairs_down` (`0.20`): 4-sided raised pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
-  - `gap` (`0.20`): 2 concentric square moats (`width ∈ [0.10, 0.75] m`, `1.2 m` landing ring, pit at `z = -1.5 m`).
-  - `platform` (`0.20`): concentric `1.5 m`-wide raised square ring (`height ∈ [0.02, 0.40] m`).
-  - `flat` (`0.20`): dedicated `BoxFlatTerrainCfg` column (`col 4`, `z = 0.0 m`) so sustained flat walking, standing, and in-place turning are trained in-distribution.
+- **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 7 equal columns** (`1/7 ≈ 14.3%` each), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 1`:
+  - `stairs_up` (`1/7`): 4-sided recessed pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
+  - `stairs_down` (`1/7`): 4-sided raised pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
+  - `gap` (`1/7`): 2 concentric square moats (`width ∈ [0.10, 0.75] m`, `1.2 m` landing ring, pit at `z = -1.5 m`).
+  - `platform` (`1/7`): concentric `1.5 m`-wide raised square ring (`height ∈ [0.02, 0.40] m`).
+  - `flat` (`1/7`): dedicated `BoxFlatTerrainCfg` column (`col 4`, `z = 0.0 m`) so sustained flat walking, standing, and curved/in-place turning are trained in-distribution.
+  - `slope_up` (`1/7`): 4-sided recessed smooth planar pyramid ramp (`2°–15°`, `3.0 m` run, convex mesh prisms, `col 5`).
+  - `slope_down` (`1/7`): 4-sided raised smooth planar pyramid ramp (`2°–15°`, `3.0 m` run, convex mesh prisms, `col 6`).
 - **Evaluation tracks (`make_cref_eval_terrain_cfg`, Table II)**: Linear `14.0 m × 4.0 m` tracks — `stairs` (`10/15/20/23 cm` riser, `30 cm` tread), `gap` (`30/50/75/80 cm`), `platform` (`20/30/40/43 cm`).
 - **Curriculum (`cref_terrain_levels_vel`)**: Promotes (`+1` row) when walked distance exceeds `min(0.8 * commanded_distance, 4.2 m)` (with `commanded_distance >= 1.0 m`) **and** the episode did not terminate by falling (`~termination_manager.terminated`); demotes (`-1` row) when `< min(0.5 * commanded_distance, 2.0 m)` and not promoted. Logs `mean`, `max`, `max_level_frac` (fraction at row 9, disambiguating `update_env_origins`'s `6.0` stationary wrap-around mean), and per-terrain means.
 
@@ -120,7 +122,7 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | | `root_height_below_feet` | `time_out = False` | `pelvis_z - min(left_ankle_z, right_ankle_z) < 0.35 m` |
 | | `heading_deviation` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `\|yaw - heading_target\| > 75°` while `\|\|cmd_xy\|\| >= 0.1 m/s` |
 | | `stalled` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): net XY displacement `< 0.35 m` over `3.5 s` while `\|\|cmd_xy\|\| >= 0.3 m/s` |
-| | `climb_same_step` | `time_out = False` | Obstacles only (disabled in `play`/`flat`): `>= 3` cumulative climb-up same-elevation touchdowns (`> 3.5 cm` climb from own last touchdown, `< 3.5 cm` diff from other foot's stance/last touchdown, overtake `< 0.20 m`, `vx_cmd >= 0.3 m/s`); blocks `stairs_up` curriculum promotion via `~fallen` and prevents hop-swap / bunny-hop evasion |
+| | `climb_same_step` | `time_out = False` | `stairs_up` only (disabled in `play`/`flat`/slopes via `terrain_types`): `>= 3` cumulative climb-up same-elevation touchdowns (`> 3.5 cm` climb from own last touchdown, `< 3.5 cm` diff from other foot's stance/last touchdown, overtake `< 0.20 m`, `vx_cmd >= 0.3 m/s`); blocks `stairs_up` curriculum promotion via `~fallen` and prevents hop-swap / bunny-hop evasion |
 
 ---
 

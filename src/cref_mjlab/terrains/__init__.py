@@ -11,6 +11,7 @@ from cref_mjlab.terrains.platform import (
   CReFPlatformTerrainCfg,
   CReFSquareFlatTerrainCfg,
 )
+from cref_mjlab.terrains.slope import CReFPyramidSlopeTerrainCfg
 from cref_mjlab.terrains.stairs import (
   PLATFORM_SIZE,
   TILE_SIZE,
@@ -26,6 +27,7 @@ __all__ = [
   "CReFFlatTerrainCfg",
   "CReFGapTerrainCfg",
   "CReFPlatformTerrainCfg",
+  "CReFPyramidSlopeTerrainCfg",
   "CReFPyramidStairsTerrainCfg",
   "CReFSquareFlatTerrainCfg",
   "CReFStairsTerrainCfg",

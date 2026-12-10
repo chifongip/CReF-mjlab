@@ -791,6 +791,59 @@ def test_climb_same_step_termination_and_step_over_step_bonus() -> None:
   assert pen_hop[1].item() == pytest.approx((0.12 / 0.20) / 0.02, rel=1e-3)
   assert pen_hop[2].item() == pytest.approx(2.0 / 0.02, rel=1e-3)
 
+  # 1c. Terrain-type gating: slope_up envs must NOT trigger ClimbSameStepTermination.
+  class _SceneWithTerrain(dict):
+    terrain = SimpleNamespace(
+      cfg=SimpleNamespace(
+        terrain_generator=SimpleNamespace(sub_terrains={"stairs_up": None, "slope_up": None})
+      ),
+      terrain_types=torch.tensor([1, 1, 0]),  # env 0,1 = slope_up, env 2 = stairs_up
+    )
+
+  slope_cmd = torch.tensor([[0.6, 0.0, 0.0]] * 3)
+  slope_env = SimpleNamespace(
+    num_envs=3,
+    step_dt=0.02,
+    device="cpu",
+    scene=_SceneWithTerrain(robot=robot, feet_ground_contact=contact),
+    command_manager=SimpleNamespace(get_command=lambda name: slope_cmd),
+  )
+  term_slope = ClimbSameStepTermination(
+    SimpleNamespace(
+      params={
+        "max_count": 1,
+        "stair_min_overtake_m": 0.20,
+        "stair_elev_thresh_m": 0.035,
+        "min_cmd_vx": 0.3,
+        "min_air_time_s": 0.10,
+      }
+    ),
+    slope_env,  # type: ignore[arg-type]
+  )
+  robot.data.site_pos_w = torch.tensor(
+    [
+      [[0.0, 0.12, 0.0], [0.18, -0.12, 0.032]],
+      [[0.0, 0.12, 0.0], [0.18, -0.12, 0.032]],
+      [[0.0, 0.12, 0.0], [0.18, -0.12, 0.032]],
+    ]
+  )
+  contact.data.force = planted
+  term_slope(slope_env)  # type: ignore[arg-type]
+  contact.data.force = left_air
+  for _ in range(6):
+    term_slope(slope_env)  # type: ignore[arg-type]
+  # Normal 10 deg uphill alternating stride: L climbs +0.063 m (> 0.035) to 0.031 m above R (< 0.035),
+  # overtake = 0.18 m (< 0.20). Only stairs_up env 2 terminates; slope_up envs 0 & 1 are exempt.
+  robot.data.site_pos_w = torch.tensor(
+    [
+      [[0.36, 0.12, 0.063], [0.18, -0.12, 0.032]],
+      [[0.36, 0.12, 0.063], [0.18, -0.12, 0.032]],
+      [[0.36, 0.12, 0.063], [0.18, -0.12, 0.032]],
+    ]
+  )
+  contact.data.force = planted
+  assert torch.equal(term_slope(slope_env), torch.tensor([False, False, True]))  # type: ignore[arg-type]
+
   # 2. FootholdPlacementReward climb_bonus_scale=3.0 only boosts strict z_lo < z_st < z_td.
   xs = torch.arange(15, dtype=torch.float32) * 0.04
   ys = (torch.arange(5, dtype=torch.float32) - 2.0) * 0.04

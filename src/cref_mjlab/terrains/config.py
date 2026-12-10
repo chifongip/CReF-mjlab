@@ -9,6 +9,7 @@ from cref_mjlab.terrains.platform import (
   CReFConcentricPlatformTerrainCfg,
   CReFPlatformTerrainCfg,
 )
+from cref_mjlab.terrains.slope import CReFPyramidSlopeTerrainCfg
 from cref_mjlab.terrains.stairs import (
   TILE_SIZE,
   TILE_SPACING,
@@ -43,10 +44,12 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
 
   Uses 8 m x 8 m active square tiles with 1 m flat connectors (9 m x 9 m pitch)
   and a central 2 m x 2 m spawn platform across 10 continuous difficulty rows and
-  5 equal columns (4 obstacle types + 1 dedicated flat column at col 4) so sustained
-  flat-ground walking, standing, and in-place turning are trained in-distribution.
+  7 equal columns (stairs_up, stairs_down, gap, platform, flat, slope_up, slope_down)
+  so sustained flat walking, curved turns, and 2-15 deg slopes are trained alongside
+  all four CReF obstacles.
   """
   pitch = TILE_SIZE + TILE_SPACING
+  prop = 1.0 / 7.0
   generator_cfg = TerrainGeneratorCfg(
     seed=42,
     curriculum=True,
@@ -54,34 +57,44 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
     border_width=2.0,
     border_height=1.0,
     num_rows=10,
-    num_cols=5,
+    num_cols=7,
     color_scheme="height",
     sub_terrains={
       "stairs_up": CReFPyramidStairsTerrainCfg(
-        proportion=0.20,
+        proportion=prop,
         direction="up",
         riser_height_range=(0.02, 0.20),
         tread_depth=0.30,
       ),
       "stairs_down": CReFPyramidStairsTerrainCfg(
-        proportion=0.20,
+        proportion=prop,
         direction="down",
         riser_height_range=(0.02, 0.20),
         tread_depth=0.30,
       ),
       "gap": CReFConcentricGapTerrainCfg(
-        proportion=0.20,
+        proportion=prop,
         gap_width_range=(0.10, 0.75),
         num_gaps=2,
         landing_width=1.2,
       ),
       "platform": CReFConcentricPlatformTerrainCfg(
-        proportion=0.20,
+        proportion=prop,
         platform_height_range=(0.02, 0.40),
         ring_width=1.5,
       ),
       "flat": BoxFlatTerrainCfg(
-        proportion=0.20,
+        proportion=prop,
+      ),
+      "slope_up": CReFPyramidSlopeTerrainCfg(
+        proportion=prop,
+        direction="up",
+        slope_angle_deg_range=(2.0, 15.0),
+      ),
+      "slope_down": CReFPyramidSlopeTerrainCfg(
+        proportion=prop,
+        direction="down",
+        slope_angle_deg_range=(2.0, 15.0),
       ),
     },
   )

@@ -468,6 +468,27 @@ def _is_flat_terrain(
   return (~has_miss) & ((z_max - z_min) < flat_height_tol)
 
 
+def _is_terrain_type(
+  env: ManagerBasedRlEnv,
+  terrain_name: str,
+) -> torch.Tensor | None:
+  """Return [B] boolean mask for envs assigned to ``terrain_name`` in the terrain grid.
+
+  Returns ``None`` when the environment has no generated ``terrain_types`` (e.g., flat-only
+  or minimal unit-test mocks), letting callers preserve default behavior.
+  """
+  terrain = getattr(env.scene, "terrain", None)
+  if terrain is None or terrain.cfg.terrain_generator is None:
+    return None
+  terrain_types = getattr(terrain, "terrain_types", None)
+  if terrain_types is None:
+    return None
+  sub_names = list(terrain.cfg.terrain_generator.sub_terrains.keys())
+  if terrain_name not in sub_names:
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=terrain_types.device)
+  return terrain_types == sub_names.index(terrain_name)
+
+
 def lin_vel_z_l2(
   env: ManagerBasedRlEnv,
   ray_sensor_name: str | None = "terrain_scan",
@@ -865,6 +886,9 @@ class SameStepPenalty(ManagerTermBase):
       climbed_same_elev = ((td_z - own_prev_z) > self.stair_elev_thresh_m) & (
         torch.abs(td_z - other_ref_z) < self.stair_elev_thresh_m
       )
+      stairs_up_mask = _is_terrain_type(env, "stairs_up")
+      if stairs_up_mask is not None:
+        climbed_same_elev = climbed_same_elev & stairs_up_mask[td_env]
       req_overtake = torch.where(
         climbed_same_elev,
         torch.full_like(overtake, self.stair_min_overtake_m),

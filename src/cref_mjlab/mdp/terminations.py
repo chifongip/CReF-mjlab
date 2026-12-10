@@ -14,7 +14,11 @@ from mjlab.sensor import ContactSensor
 from mjlab.tasks.velocity.mdp import UniformVelocityCommand, out_of_terrain_bounds
 from mjlab.utils.lab_api.math import wrap_to_pi
 
-from cref_mjlab.mdp.rewards import _resolve_entity_ids, foot_vertical_contact_mask
+from cref_mjlab.mdp.rewards import (
+  _is_terrain_type,
+  _resolve_entity_ids,
+  foot_vertical_contact_mask,
+)
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -209,6 +213,9 @@ class ClimbSameStepTermination(ManagerTermBase):
       climbed_same_elev = ((td_z - own_prev_z) > self.stair_elev_thresh_m) & (
         torch.abs(td_z - other_ref_z) < self.stair_elev_thresh_m
       )
+      stairs_up_mask = _is_terrain_type(env, "stairs_up")
+      if stairs_up_mask is not None:
+        climbed_same_elev = climbed_same_elev & stairs_up_mask[td_env]
       is_climb_same_step = (
         air_ok
         & ever_ok

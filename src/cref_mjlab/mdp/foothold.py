@@ -11,7 +11,7 @@ from mjlab.entity import Entity
 from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.sensor import ContactSensor, RayCastSensor
 
-from cref_mjlab.mdp.rewards import foot_vertical_contact_mask
+from cref_mjlab.mdp.rewards import _is_terrain_type, foot_vertical_contact_mask
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -589,6 +589,9 @@ class FootholdPlacementReward(ManagerTermBase):
           & ((other_ref_z - own_prev_z) > self.climb_elev_thresh_m)
           & ((td_z - other_ref_z) > self.climb_elev_thresh_m)
         )
+        stairs_up_mask = _is_terrain_type(env, "stairs_up")
+        if stairs_up_mask is not None:
+          step_over_step_climb = step_over_step_climb & stairs_up_mask[td_env]
         td_scale = torch.where(
           step_over_step_climb,
           torch.full_like(min_dist, self.climb_bonus_scale),

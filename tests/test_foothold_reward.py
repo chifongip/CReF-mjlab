@@ -732,6 +732,7 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   cfg.scene.num_envs = 2
   cfg.scene.terrain = make_cref_eval_terrain_cfg("stairs", "hard")
   cfg.terminations.pop("out_of_terrain_bounds", None)
+  cfg.terminations.pop("heading_deviation", None)
   cfg.curriculum = {}
   env = ManagerBasedRlEnv(cfg=cfg, device="cuda:0")
   env.reset()
