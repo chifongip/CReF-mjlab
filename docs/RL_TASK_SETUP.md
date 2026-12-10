@@ -96,11 +96,12 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | `heading` target | Spawn yaw (`axis ± 15°`), resamples `axis ± 15°`; `10%` episodes turn-in-place (`vx=0, \|wz\| ∈ [0.3, 1.0]`) | `(-π, π)` rad | Resampled every `(4.0, 8.0) s`; `rel_standing_envs = 0.1` (10% standing) |
 
 ### Terrains & Curriculum
-- **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 4 equal columns** (`0%` flat), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 1`:
-  - `stairs_up` (`0.25`): 4-sided recessed pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
-  - `stairs_down` (`0.25`): 4-sided raised pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
-  - `gap` (`0.25`): 2 concentric square moats (`width ∈ [0.10, 0.75] m`, `1.2 m` landing ring, pit at `z = -1.5 m`).
-  - `platform` (`0.25`): concentric `1.5 m`-wide raised square ring (`height ∈ [0.02, 0.40] m`).
+- **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 5 equal columns** (`20%` each), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 1`:
+  - `stairs_up` (`0.20`): 4-sided recessed pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
+  - `stairs_down` (`0.20`): 4-sided raised pyramid stairs, `riser ∈ [0.02, 0.20] m`, `tread = 0.30 m` (10 steps).
+  - `gap` (`0.20`): 2 concentric square moats (`width ∈ [0.10, 0.75] m`, `1.2 m` landing ring, pit at `z = -1.5 m`).
+  - `platform` (`0.20`): concentric `1.5 m`-wide raised square ring (`height ∈ [0.02, 0.40] m`).
+  - `flat` (`0.20`): dedicated `BoxFlatTerrainCfg` column (`col 4`, `z = 0.0 m`) so sustained flat walking, standing, and in-place turning are trained in-distribution.
 - **Evaluation tracks (`make_cref_eval_terrain_cfg`, Table II)**: Linear `14.0 m × 4.0 m` tracks — `stairs` (`10/15/20/23 cm` riser, `30 cm` tread), `gap` (`30/50/75/80 cm`), `platform` (`20/30/40/43 cm`).
 - **Curriculum (`cref_terrain_levels_vel`)**: Promotes (`+1` row) when walked distance exceeds `min(0.8 * commanded_distance, 4.2 m)` (with `commanded_distance >= 1.0 m`) **and** the episode did not terminate by falling (`~termination_manager.terminated`); demotes (`-1` row) when `< min(0.5 * commanded_distance, 2.0 m)` and not promoted. Logs `mean`, `max`, `max_level_frac` (fraction at row 9, disambiguating `update_env_origins`'s `6.0` stationary wrap-around mean), and per-terrain means.
 
@@ -134,7 +135,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `orientation` | $\exp(-\|r_{xy}^{\text{grav}}\|_2^2 / 0.05)$ | `1.0` | `1.0` | G1 Adapt | Smooth L2 pelvis tilt (`sigma = 0.05`); permits natural `6–10°` forward lean on `stairs_up` |
 | `torso_orientation` | $\exp(-(\|r_{xy}^{\text{grav, torso}}\|_2^2 + q_{\text{waist\_yaw}}^2)/0.05)$ | — | `1.0` | G1 Add | Stabilizes G1 3-DoF waist & torso-mounted depth camera (`RPL-mjlab`) |
 | `feet_contact` | $\mathbb{I}_{\text{stand}}\mathbb{I}_{\text{both}} + (1 - \mathbb{I}_{\text{stand}})\mathbb{I}_{\text{single}}^{0.2\text{s}}$ | `1.5` | `1.5` | G1 Adapt | $u_s = 0.1\text{ m/s}$, standing requires raw both-feet contact (`\|F_z\| > 1 N`, blocks 0-vel micro-stepping); moving uses 10-step (`0.2 s`) window, 2-step OR `contact_filt`, `max_stance_s = 1.2 s` (blocks 1-foot pivoting) |
-| `feet_swing_clearance` | $\mathbb{I}_{\text{mov}}\mathbb{I}_{\text{single}}\mathbb{I}(v_{\text{prog}} \ge 0.2)\operatorname{clamp}((z^{\text{sole}} - \max(z^{\text{terr}}, z^{\text{stance}}))/h_{\text{eff}}, 0, 1)$ | — | `0.2` | G1 Add | Terrain-adaptive clearance: `h = 0.08 m` over rising obstacles (`> stance + 0.02 m`), `0.04 m` on flat/gap/downstairs |
+| `feet_swing_clearance` | $\mathbb{I}_{\text{mov}}\mathbb{I}_{\text{single}}\mathbb{I}(v_{\text{prog}} \ge 0.2)\operatorname{clamp}((z^{\text{sole}} - \max(z^{\text{terr}}, z^{\text{stance}}))/h_{\text{eff}}, 0, 1) \cdot d_{\text{flat}}$ | — | `0.2` | G1 Add | Terrain-adaptive clearance: `h = 0.08 m` uncapped over rising obstacles (`> stance + 0.02 m`) and `0.04 m` uncapped on `gap`/`stairs_down`; on verified `flat` (`terrain_scan` `Δz < 4 cm`, no miss), trapezoidal cap (`4–10 cm` full, linear decay to `0` at `18 cm`) |
 | `feet_y_distance` | $\exp(-10 |d_y^{\text{feet}} - 0.24|)$ | `0.1` | `0.5` | G1 Adapt | Target `0.27 -> 0.24 m`, weight `0.1 -> 0.5` to prevent feet drifting inward |
 | `foothold_placement` | $\frac{1}{\Delta t}\sum_f I_{\text{td}}^f \mathbb{I}(T_{\text{air}}^f \ge 0.20)\mathbb{I}_{\text{alt}}\,\gamma_{\text{climb}}\exp(-d_{xz}^f / s_{xz})$ (Eq. 23) | `2.0` | `0.25` (`dt`-comp.) | G1 Adapt | `s_xz = 0.04 m`, `min_air_time_s = 0.20 s`, alternation gate, `forward_margin_max = 0.15 m`, `climb_bonus_scale = 3.0` on strict $z_{\text{lo}} < z_{\text{st}} < z_{\text{td}}$ (`3.5 cm`); `foothold_fcqr` (`-2.0`) in `CReF-G1-FCQR` |
 | `foot_edge_contact` | $\sum_f \mathbb{I}(\|F_z^f\| > 5)\,\text{bad\_ratio}(r=0.12, \Delta z > 0.05)$ | — | `-3.0` | G1 Add | Dense stance overhang penalty (`fcqr_foothold_penalty`) paired with `foothold_placement` (omitted in `CReF-G1-FCQR`) |
@@ -142,7 +143,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `lin_vel_z` | $v_z^2$ | `-1.0` | `-0.4` (`2.5×` flat) | G1 Adapt | Terrain-adaptive via `terrain_scan`: `-1.0` on flat (`Δz < 4 cm`, no miss), `-0.4` on stairs/gaps/platforms |
 | `ang_vel_xy` | $\|\omega_{xy}\|^2$ | `-0.05` | `-0.05` | Exact | Pelvis roll/pitch angular velocity |
 | `torso_ang_vel_xy` | $\|\omega_{xy}^{\text{torso, body}}\|^2$ | — | `-0.2` | G1 Add | Torso roll/pitch angular velocity damping (`RPL-mjlab`) |
-| `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | `-3e-4` | G1 Adapt | 15 lower-body DoFs; relaxed for leg swing |
+| `joint_vel` | $\|\dot{q}_{15}\|^2$ | `-1e-3` | `-3e-4` (`3×` flat) | G1 Adapt | 15 lower-body DoFs; terrain-adaptive via `terrain_scan`: `-9e-4` on flat (suppresses high-stepping), `-3e-4` on obstacles |
 | `action_rate` | $\|a_t - a_{t-1}\|^2$ | `-0.01` | `-0.01` | Exact | First difference of raw policy actions |
 | `action_smoothness` | $\|a_t - 2a_{t-1} + a_{t-2}\|^2$ | `-0.01` | `-0.01` | Exact | Second difference of raw policy actions |
 | `feet_air_time` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{first}}^f ([0.4 - T_{\text{air}}^f]_+ + 0.5[T_{\text{air}}^f - 0.9]_+)$ | `-2.5` | `-0.75` (`dt`-comp.) | G1 Adapt | Two-sided `[0.4, 0.9] s` deadband, `dt`-compensated impulse, 2-step OR `contact_filt`, `\|\|u_cmd\|\| >= 0.1` |

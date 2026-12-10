@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mjlab.terrains import TerrainEntityCfg, TerrainGeneratorCfg
+from mjlab.terrains import BoxFlatTerrainCfg, TerrainEntityCfg, TerrainGeneratorCfg
 
 from cref_mjlab.terrains.gap import CReFConcentricGapTerrainCfg, CReFGapTerrainCfg
 from cref_mjlab.terrains.platform import (
@@ -43,8 +43,8 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
 
   Uses 8 m x 8 m active square tiles with 1 m flat connectors (9 m x 9 m pitch)
   and a central 2 m x 2 m spawn platform across 10 continuous difficulty rows and
-  4 equal obstacle columns (no dedicated flat column) so turning in any direction
-  still requires traversing the obstacle.
+  5 equal columns (4 obstacle types + 1 dedicated flat column at col 4) so sustained
+  flat-ground walking, standing, and in-place turning are trained in-distribution.
   """
   pitch = TILE_SIZE + TILE_SPACING
   generator_cfg = TerrainGeneratorCfg(
@@ -54,31 +54,34 @@ def make_cref_train_terrain_cfg() -> TerrainEntityCfg:
     border_width=2.0,
     border_height=1.0,
     num_rows=10,
-    num_cols=4,
+    num_cols=5,
     color_scheme="height",
     sub_terrains={
       "stairs_up": CReFPyramidStairsTerrainCfg(
-        proportion=0.25,
+        proportion=0.20,
         direction="up",
         riser_height_range=(0.02, 0.20),
         tread_depth=0.30,
       ),
       "stairs_down": CReFPyramidStairsTerrainCfg(
-        proportion=0.25,
+        proportion=0.20,
         direction="down",
         riser_height_range=(0.02, 0.20),
         tread_depth=0.30,
       ),
       "gap": CReFConcentricGapTerrainCfg(
-        proportion=0.25,
+        proportion=0.20,
         gap_width_range=(0.10, 0.75),
         num_gaps=2,
         landing_width=1.2,
       ),
       "platform": CReFConcentricPlatformTerrainCfg(
-        proportion=0.25,
+        proportion=0.20,
         platform_height_range=(0.02, 0.40),
         ring_width=1.5,
+      ),
+      "flat": BoxFlatTerrainCfg(
+        proportion=0.20,
       ),
     },
   )

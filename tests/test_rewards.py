@@ -836,7 +836,7 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
   """Verify flat-amplified lin_vel_z and obstacle-exempt FlatGaitSymmetryPenalty."""
   from types import SimpleNamespace
 
-  from cref_mjlab.mdp.rewards import FlatGaitSymmetryPenalty, lin_vel_z_l2
+  from cref_mjlab.mdp.rewards import FlatGaitSymmetryPenalty, joint_vel_l2, lin_vel_z_l2
 
   # 3 envs: env 0 flat, env 1 stairs (dz=0.20), env 2 gap (ray miss).
   hits_z = torch.zeros(3, 4)
@@ -845,11 +845,33 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
   dists = torch.ones(3, 4)
   dists[2, 3] = -1.0  # gap miss
   scan = SimpleNamespace(data=SimpleNamespace(hit_pos_w=hit_pos_w, distances=dists))
-  robot = SimpleNamespace(
-    find_joints=lambda names, preserve_order=True: ([0, 1], list(names)),
+  class _Robot:
+    def __init__(self) -> None:
+      self.data = SimpleNamespace(
+        root_link_lin_vel_b=torch.tensor([[0.0, 0.0, 0.5]] * 3),
+        root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 3),
+        joint_pos=torch.zeros(3, 2),
+        joint_vel=torch.tensor([[2.0, 1.0]] * 3),
+        site_pos_w=torch.tensor([[[0.0, 0.12, 0.14], [0.0, -0.12, 0.0]]] * 3),
+        body_link_lin_vel_w=torch.tensor([[[0.5, 0.0, 0.0], [0.0, 0.0, 0.0]]] * 3),
+      )
+
+    def find_joints(self, names, preserve_order=True):
+      return [0, 1], list(names)
+
+    def find_bodies(self, names, preserve_order=True):
+      return [0, 1], list(names)
+
+    def find_sites(self, names, preserve_order=True):
+      return [0, 1], list(names)
+
+  robot = _Robot()
+  foot_pc = SimpleNamespace(
+    _local_offsets=torch.tensor([[0.0, 0.0, 1.5], [0.16, 0.0, 1.5]]),
+    num_rays_per_frame=2,
     data=SimpleNamespace(
-      root_link_lin_vel_b=torch.tensor([[0.0, 0.0, 0.5]] * 3),
-      joint_pos=torch.zeros(3, 2),
+      hit_pos_w=torch.zeros(3, 4, 3),
+      distances=torch.ones(3, 4),
     ),
   )
   planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]] * 3)
@@ -861,13 +883,46 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
     num_envs=3,
     device="cpu",
     step_dt=0.02,
-    scene={"robot": robot, "terrain_scan": scan, "feet_ground_contact": contact},
+    scene={
+      "robot": robot,
+      "terrain_scan": scan,
+      "foot_pointcloud": foot_pc,
+      "feet_ground_contact": contact,
+    },
     command_manager=SimpleNamespace(get_command=lambda name: cmd),
   )
 
-  # 1. lin_vel_z_l2: 2.5x on flat (env 0), 1.0x on stairs (env 1) and gap (env 2).
+  # 1. lin_vel_z_l2 & joint_vel_l2: amplified on flat (env 0), 1.0x on stairs (env 1) and gap (env 2).
   vz_pen = lin_vel_z_l2(mock_env, ray_sensor_name="terrain_scan", flat_scale=2.5)  # type: ignore[arg-type]
   assert torch.allclose(vz_pen, torch.tensor([2.5 * 0.25, 0.25, 0.25]), atol=1e-5)
+  jv_pen = joint_vel_l2(mock_env, ray_sensor_name="terrain_scan", flat_scale=3.0)  # type: ignore[arg-type]
+  assert torch.allclose(jv_pen, torch.tensor([3.0 * 5.0, 5.0, 5.0]), atol=1e-5)
+
+  # 1b. FeetSwingClearanceReward flat upper-bound trapezoid:
+  #     At 0.14 m lift (halfway between 0.10 and 0.18 m), flat env 0 decays to 0.5,
+  #     while stairs (env 1) and gap (env 2) remain uncapped at 1.0.
+  clr = FeetSwingClearanceReward(
+    SimpleNamespace(
+      params={
+        "target_height_m": 0.08,
+        "flat_target_height_m": 0.04,
+        "flat_max_height_m": 0.10,
+        "flat_decay_end_m": 0.18,
+        "window_x_min": -0.08,
+        "window_x_max": 0.35,
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+  contact.data.force = left_air
+  clr(mock_env)  # prime 2-step contact_filt
+  assert torch.allclose(clr(mock_env), torch.tensor([0.5, 1.0, 1.0]), atol=1e-5)
+  # At 0.20 m (>= 0.18 m), flat env 0 drops to 0.0 while gap env 2 stays 1.0.
+  robot.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.20], [0.0, -0.12, 0.0]]] * 3)
+  assert torch.allclose(clr(mock_env), torch.tensor([0.0, 1.0, 1.0]), atol=1e-5)
+  # At 0.08 m (inside [0.04, 0.10] sweet spot), flat env 0 gets full 1.0.
+  robot.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.08], [0.0, -0.12, 0.0]]] * 3)
+  assert torch.allclose(clr(mock_env), torch.tensor([1.0, 1.0, 1.0]), atol=1e-5)
 
   # 2. FlatGaitSymmetryPenalty:
   #    Left swings 0.20 s with peak knee 0.60 rad; right swings 0.30 s with peak knee 1.00 rad.

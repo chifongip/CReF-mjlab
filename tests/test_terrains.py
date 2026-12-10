@@ -105,11 +105,11 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
   cfg = make_cref_train_terrain_cfg()
   assert cfg.terrain_generator is not None
   assert cfg.max_init_terrain_level == 1
-  assert "flat" not in cfg.terrain_generator.sub_terrains
+  assert "flat" in cfg.terrain_generator.sub_terrains
   gen = TerrainGenerator(cfg.terrain_generator, device="cpu")
   spec = mujoco.MjSpec()
   gen.compile(spec)
-  assert gen.terrain_origins.shape == (10, 4, 3)
+  assert gen.terrain_origins.shape == (10, 5, 3)
 
   model = spec.compile()
   data = mujoco.MjData(model)
@@ -192,6 +192,13 @@ def test_train_curriculum_terrain_compiles_and_is_omnidirectional() -> None:
     assert _raycast_z(model, data, o_plat[0] + 3.25 * dx, o_plat[1] + 3.25 * dy) == pytest.approx(
       0.0, abs=1e-4
     )
+
+  # col 4: dedicated flat tile at z=0.0 across all rows.
+  for row in (0, 9):
+    o_flat = gen.terrain_origins[row, 4]
+    assert o_flat[2] == pytest.approx(0.0, abs=1e-4)
+    assert _raycast_z(model, data, o_flat[0], o_flat[1]) == pytest.approx(0.0, abs=1e-4)
+    assert _raycast_z(model, data, o_flat[0] + 3.0, o_flat[1]) == pytest.approx(0.0, abs=1e-4)
 
 
 def test_cref_terrain_levels_vel_caps_promotion_and_demotion() -> None:

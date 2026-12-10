@@ -279,6 +279,14 @@ class FeetSwingClearanceReward(ManagerTermBase):
     self.flat_target_height_m: float = float(
       params.get("flat_target_height_m", self.target_height_m)
     )
+    raw_flat_max = params.get("flat_max_height_m", None)
+    raw_flat_decay = params.get("flat_decay_end_m", None)
+    self.flat_max_height_m: float | None = float(raw_flat_max) if raw_flat_max is not None else None
+    self.flat_decay_end_m: float | None = (
+      float(raw_flat_decay) if raw_flat_decay is not None else None
+    )
+    self.flat_ray_sensor_name: str = str(params.get("flat_ray_sensor_name", "terrain_scan"))
+    self.flat_height_tol: float = float(params.get("flat_height_tol", 0.04))
     self.obstacle_height_thresh_m: float = float(
       params.get("obstacle_height_thresh_m", 0.02)
     )
@@ -288,6 +296,9 @@ class FeetSwingClearanceReward(ManagerTermBase):
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
     if self.target_height_m <= 0.0 or self.flat_target_height_m <= 0.0:
       raise ValueError("target_height_m and flat_target_height_m must be strictly positive.")
+    if self.flat_max_height_m is not None:
+      if self.flat_decay_end_m is None or self.flat_decay_end_m <= self.flat_max_height_m:
+        raise ValueError("flat_decay_end_m must be strictly greater than flat_max_height_m.")
     if self.window_x_max < self.window_x_min:
       raise ValueError("window_x_max must be >= window_x_min.")
     self.robot: Entity = env.scene["robot"]
@@ -351,9 +362,21 @@ class FeetSwingClearanceReward(ManagerTermBase):
       torch.full_like(ref_z, self.flat_target_height_m),
     )
     clearance_m = torch.clamp(sole_z - ref_z, min=0.0)
-    clearance = (torch.minimum(clearance_m / eff_target, torch.ones_like(clearance_m)) * swing).sum(
-      dim=-1
-    )
+    raw_score = torch.minimum(clearance_m / eff_target, torch.ones_like(clearance_m))
+    # On verified flat terrain only (exempting gaps, stairs_down, stairs_up, platforms),
+    # decay clearance reward past flat_max_height_m so exaggerated high-stepping loses credit.
+    if self.flat_max_height_m is not None and self.flat_decay_end_m is not None:
+      is_flat = _is_flat_terrain(env, self.flat_ray_sensor_name, self.flat_height_tol)
+      if is_flat is not None:
+        apply_cap = is_flat.unsqueeze(-1) & (~obstacle_ahead)
+        decay = torch.clamp(
+          (self.flat_decay_end_m - clearance_m)
+          / (self.flat_decay_end_m - self.flat_max_height_m),
+          min=0.0,
+          max=1.0,
+        )
+        raw_score = torch.where(apply_cap, raw_score * decay, raw_score)
+    clearance = (raw_score * swing).sum(dim=-1)
 
     # Progress guard: swing foot moving forward (along base heading) or upward.
     qw, qx, qy, qz = self.robot.data.root_link_quat_w.unbind(dim=-1)
@@ -460,6 +483,25 @@ def lin_vel_z_l2(
       scale = torch.where(is_flat, torch.full_like(vz_sq, flat_scale), torch.ones_like(vz_sq))
       return scale * vz_sq
   return vz_sq
+
+
+def joint_vel_l2(
+  env: ManagerBasedRlEnv,
+  ray_sensor_name: str | None = "terrain_scan",
+  flat_scale: float = 1.0,
+  flat_height_tol: float = 0.04,
+  asset_cfg: SceneEntityCfg = _LOWER_CFG,
+) -> torch.Tensor:
+  """Lower-body joint velocity squared penalty with optional flat-ground amplification (Table I)."""
+  asset: Entity = env.scene[asset_cfg.name]
+  jnt_ids = _resolve_entity_ids(asset, asset_cfg, "joint", LOWER_BODY_JOINT_NAMES)
+  qvel_sq = torch.sum(torch.square(asset.data.joint_vel[:, jnt_ids]), dim=-1)
+  if flat_scale != 1.0 and ray_sensor_name is not None:
+    is_flat = _is_flat_terrain(env, ray_sensor_name, flat_height_tol)
+    if is_flat is not None:
+      scale = torch.where(is_flat, torch.full_like(qvel_sq, flat_scale), torch.ones_like(qvel_sq))
+      return scale * qvel_sq
+  return qvel_sq
 
 
 def ang_vel_xy_l2(
