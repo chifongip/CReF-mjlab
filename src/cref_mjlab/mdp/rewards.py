@@ -177,11 +177,13 @@ def torso_ang_vel_xy_l2(
 
 
 class FeetContactReward(ManagerTermBase):
-  """Standing + short-horizon (0.2 s) single-foot contact shaping (Table I).
+  """Standing double-support + short-horizon (0.2 s) single-foot contact shaping (Table I).
 
-  Applies the same 2-step OR contact filter (``contact | prev_contact`` on
-  ``|F_z| > force_threshold``) as ``FeetAirTimeReward`` so 1-step micro-unloads
-  cannot earn single-contact reward while bypassing air-time shaping.
+  On standing commands (``||u_cmd|| < u_s``), requires both feet in raw vertical contact
+  (``|F_z| > force_threshold``) so lifting a foot to micro-step in place forfeits the
+  standing reward immediately. On moving/turning commands, applies the same 2-step OR
+  contact filter (``contact | prev_contact``) as ``FeetAirTimeReward`` so 1-step
+  micro-unloads cannot earn single-contact reward while bypassing air-time shaping.
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
@@ -241,8 +243,9 @@ class FeetContactReward(ManagerTermBase):
     self._history[:, self._cursor] = single_contact
     self._cursor = (self._cursor + 1) % self.window_steps
     i_single_window = self._history.any(dim=-1).float()
+    both_contact = (raw_contact.sum(dim=-1) == 2).float()
 
-    return i_stand + (1.0 - i_stand) * i_single_window
+    return i_stand * both_contact + (1.0 - i_stand) * i_single_window
 
 
 class FeetSwingClearanceReward(ManagerTermBase):

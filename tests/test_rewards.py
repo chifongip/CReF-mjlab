@@ -192,7 +192,8 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   mock_env.scene["feet_ground_contact"].data.force = planted
   assert torch.allclose(at_term(mock_env), torch.tensor([0.10 / 0.02, 0.0]), atol=1e-4)
 
-  # FeetContactReward uses matching 2-step OR contact_filt so 1-step unloads cannot farm reward.
+  # FeetContactReward uses matching 2-step OR contact_filt for moving single-support
+  # and requires raw both-feet contact during standing commands (blocks 0-vel micro-stepping).
   fc_cfg = SimpleNamespace(
     params={
       "sensor_name": "feet_ground_contact",
@@ -204,17 +205,18 @@ def test_negative_netforce_contact_and_reward_edge_cases() -> None:
   )
   fc_term = FeetContactReward(fc_cfg, mock_env)  # type: ignore[arg-type]
   mock_env.scene["feet_ground_contact"].data.force = planted
-  # Env 0 moving (both feet planted -> 0.0), Env 1 standing (-> 1.0).
+  # Env 0 moving (both feet planted -> 0.0), Env 1 standing with both feet planted (-> 1.0).
   assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
-  # 1-step foot 0 unload followed by planted -> contact_filt stays double-stance -> env 0 stays 0.0.
+  # 1-step foot 0 unload: env 0 contact_filt stays double-stance (0.0); env 1 loses standing credit (0.0).
   mock_env.scene["feet_ground_contact"].data.force = foot0_air
-  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
+  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 0.0]))
+  # Back to both planted: env 0 stays 0.0; env 1 regains standing credit (1.0).
   mock_env.scene["feet_ground_contact"].data.force = planted
   assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
-  # 2 consecutive unloaded steps confirm single-foot contact -> env 0 receives 1.0.
+  # 2 consecutive unloaded steps confirm single-foot contact -> env 0 receives 1.0, env 1 stays 0.0.
   mock_env.scene["feet_ground_contact"].data.force = foot0_air
-  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 1.0]))
-  assert torch.allclose(fc_term(mock_env), torch.tensor([1.0, 1.0]))
+  assert torch.allclose(fc_term(mock_env), torch.tensor([0.0, 0.0]))
+  assert torch.allclose(fc_term(mock_env), torch.tensor([1.0, 0.0]))
 
   # Restore vel_w & force for FootImpactAccReward check.
   mock_env.scene["robot"].data.body_link_lin_vel_w = vel_w
