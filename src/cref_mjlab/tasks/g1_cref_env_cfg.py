@@ -396,6 +396,7 @@ def make_g1_cref_env_cfg(
         "stair_min_overtake_m": 0.20,
         "stair_elev_thresh_m": 0.035,
         "min_cmd_vx": 0.3,
+        "max_cmd_wz": 0.3,
         "min_air_time_s": 0.10,
         "force_threshold": 5.0,
       },

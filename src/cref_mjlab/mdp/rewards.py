@@ -111,7 +111,8 @@ def lin_vel_tracking_exp(
     if isinstance(cmd_term, UniformVelocityCommand) and cmd_term.cfg.heading_command:
       heading_err = wrap_to_pi(asset.data.heading_w - cmd_term.heading_target)
       cos_gate = torch.cos(heading_err).clamp(min=0.0)
-      rew = is_low_speed * rew + (1.0 - is_low_speed) * (rew * cos_gate)
+      apply_gate = (1.0 - is_low_speed) * cmd_term.is_heading_env.float()
+      rew = (1.0 - apply_gate) * rew + apply_gate * (rew * cos_gate)
   return rew
 
 
@@ -787,6 +788,7 @@ class SameStepPenalty(ManagerTermBase):
     self.stair_min_overtake_m: float = float(params.get("stair_min_overtake_m", 0.20))
     self.stair_elev_thresh_m: float = float(params.get("stair_elev_thresh_m", 0.04))
     self.min_cmd_vx: float = float(params.get("min_cmd_vx", 0.3))
+    self.max_cmd_wz: float = float(params.get("max_cmd_wz", 0.3))
     self.min_air_time_s: float = float(params.get("min_air_time_s", 0.10))
     self.force_threshold: float = float(params.get("force_threshold", 5.0))
 
@@ -870,7 +872,10 @@ class SameStepPenalty(ManagerTermBase):
       )
 
       shortfall = torch.clamp((req_overtake - overtake) / req_overtake, min=0.0, max=1.0)
-      active = air_ok & ever_ok & fwd_cmd_ok
+      # Exempt inner-foot landings during sharp curved turns (|wz_cmd| >= max_cmd_wz) on
+      # non-climbing steps, while always keeping climb-up same-step enforcement active.
+      wz_ok = climbed_same_elev | (torch.abs(cmd[td_env, 2]) < self.max_cmd_wz)
+      active = air_ok & ever_ok & fwd_cmd_ok & wz_ok
       td_pen = torch.where(active, shortfall, torch.zeros_like(shortfall))
       penalty.index_add_(0, td_env, td_pen)
       self._last_td_pos[td_env, td_foot] = foot_pos_w[td_env, td_foot]

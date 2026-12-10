@@ -480,6 +480,7 @@ def test_heading_gate_and_anti_escape_stall_terminations() -> None:
         [[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.0, 0.0, 0.0]]
       )
       self.heading_target = torch.zeros(3)
+      self.is_heading_env = torch.tensor([True, True, True])
 
   cmd = _MockCmd()
   # Env 0: aligned (0 deg), Env 1: turned 90 deg away, Env 2: standing (turned 120 deg -> ignored).
@@ -508,6 +509,14 @@ def test_heading_gate_and_anti_escape_stall_terminations() -> None:
   # Heading deviation termination (> 75 deg): only moving env 1 terminates.
   hd = heading_deviation_exceeded(mock_env, max_heading_error_rad=math.radians(75.0))  # type: ignore[arg-type]
   assert torch.equal(hd, torch.tensor([False, True, False]))
+
+  # Free curved-walking env (is_heading_env=False) bypasses both heading gate and termination.
+  cmd.is_heading_env[1] = False
+  rew_free = lin_vel_tracking_exp(mock_env, use_heading_gate=True)  # type: ignore[arg-type]
+  assert torch.allclose(rew_free, torch.tensor([1.0, 1.0, 1.0]), atol=1e-5)
+  hd_free = heading_deviation_exceeded(mock_env, max_heading_error_rad=math.radians(75.0))  # type: ignore[arg-type]
+  assert torch.equal(hd_free, torch.tensor([False, False, False]))
+  cmd.is_heading_env[1] = True
 
   # StallTermination over 0.10 s (5 steps): env 0 advances 0.5 m, env 1 stalls, env 2 stands.
   stall_cfg = SimpleNamespace(
@@ -575,6 +584,15 @@ def test_anti_pivot_stance_cap_hip_yaw_straight_and_same_step_penalty() -> None:
   contact.data.force = planted
   pen = ss(mock_env)  # type: ignore[arg-type]
   assert torch.allclose(pen, torch.tensor([0.0, 1.0 / 0.02, 0.0]), atol=1e-4)
+
+  # Sharp curved walking (vx=0.4, wz=0.8 >= max_cmd_wz=0.3) exempts non-climbing inner-foot landings.
+  cmd_curve = torch.tensor([[0.6, 0.0, 0.0], [0.4, 0.0, 0.8], [0.0, 0.0, 0.8]])
+  mock_env.command_manager = SimpleNamespace(get_command=lambda name: cmd_curve)
+  contact.data.force = left_air
+  for _ in range(6):
+    ss(mock_env)  # type: ignore[arg-type]
+  contact.data.force = planted
+  assert torch.allclose(ss(mock_env), torch.zeros(3), atol=1e-4)  # type: ignore[arg-type]
 
   # 2b. SameStepPenalty staggered climb-up: climbing +0.20 m onto the SAME elevation as stance
   # foot with 0.14 m stagger (< 0.20 m stair_min_overtake_m) must be penalized, whereas flat

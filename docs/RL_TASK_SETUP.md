@@ -93,7 +93,7 @@ Obstacle tasks use `CReFTerrainVelocityCommandCfg` (forward-only `0.4 m/s` movin
 | :--- | :--- | :--- | :--- |
 | `lin_vel_x` / `lin_vel_y` | `(0.4, 1.0)` / `(0.0, 0.0)` m/s | `(0.0, 1.0)` / `(0.0, 0.0)` m/s | Forward-only (`v_y` inert in Viser GUI; lateral drift penalized by `lin_vel_tracking`) |
 | `ang_vel_z` / `stiffness` | `(-1.0, 1.0)` rad/s / `1.0` | `(-0.5, 0.5)` rad/s / `0.5` | Closed-loop heading control (`heading_command=True`, `rel_heading_envs=1.0`, `rel_forward_envs=0.0`) |
-| `heading` target | Spawn yaw (`axis ± 15°`), resamples `axis ± 15°`; `10%` episodes turn-in-place (`vx=0, \|wz\| ∈ [0.3, 1.0]`) | `(-π, π)` rad | Resampled every `(4.0, 8.0) s`; `rel_standing_envs = 0.1` (10% standing) |
+| `heading` target | Spawn yaw (`axis ± 15°`), resamples `axis ± 15°`; `10%` episodes turn-in-place (`vx=0, \|wz\| ∈ [0.3, 1.0]`); `flat` column splits moving resamples `50/50` straight vs. free curved (`vx ∈ [0.4, 1.0], wz ∈ [-1.0, 1.0]`, `is_heading_env=False`) | `(-π, π)` rad | Resampled every `(4.0, 8.0) s`; `rel_standing_envs = 0.1` (10% standing) |
 
 ### Terrains & Curriculum
 - **Training grid (`make_cref_train_terrain_cfg`, Fig. 3)**: **10 difficulty rows × 5 equal columns** (`20%` each), `8.0 m × 8.0 m` active square tiles + `1.0 m` connectors (`9.0 m` pitch), `2.0 m` border, `2.0 m` central spawn pad, `max_init_terrain_level = 1`:
@@ -155,7 +155,7 @@ All 21 Table I terms plus 3 G1 additions (`torso_orientation`, `torso_ang_vel_xy
 | `hip_pos` | $\sum_{j \in \mathcal{J}_{\text{hip } x/z}} (q_j - q_j^0)^2$ | `-7.0` | `-1.5` | G1 Adapt | Hip roll & yaw deviation from `q0` |
 | `hip_yaw_straight` | $\mathbb{I}(\|\omega_z^{\text{cmd}}\| < 0.2)\sum_{j \in \text{hip\_yaw}} [\|q_j\| - 0.12]_+^2$ | — | `-10.0` | G1 Add | `±7°` deadband hip-yaw alignment during straight walking/standing (blocks duck-foot splay) |
 | `ankle_pos` | $\sum_{j \in \mathcal{J}_{\text{ank } x}} (q_j - q_j^0)^2$ | `-10.0` | `-2.0` | G1 Adapt | Ankle roll deviation from `q0` |
-| `same_step` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{td}}^f \mathbb{I}_{\text{fwd}}\operatorname{clamp}((d_{\text{req}} - \Delta x_{\text{overtake}})/d_{\text{req}}, 0, 1)$ | — | `-0.50` (`dt`-comp.) | G1 Add | Touchdown penalty: `d_req = 0.20 m` on climb-up same-elevation (`> 3.5 cm` climb & `< 3.5 cm` diff from stance), else `0.12 m` |
+| `same_step` | $\frac{1}{\Delta t}\sum_f \mathbb{I}_{\text{td}}^f \mathbb{I}_{\text{fwd}}\operatorname{clamp}((d_{\text{req}} - \Delta x_{\text{overtake}})/d_{\text{req}}, 0, 1)$ | — | `-0.50` (`dt`-comp.) | G1 Add | Touchdown penalty: `d_req = 0.20 m` on climb-up same-elevation (`> 3.5 cm` climb & `< 3.5 cm` diff from stance, always active), else `0.12 m` when `\|wz_cmd\| < 0.3` (exempts sharp curved inner-foot steps) |
 | `flat_gait_symmetry` | $\frac{1}{\Delta t}\mathbb{I}_{\text{td}}\mathbb{I}_{\text{flat,fwd}}\big([|\Delta q_{\text{knee}}^{\text{peak}}| - 0.05]_+ + 2[|\Delta T_{\text{air}}| - 0.03]_+\big)$ | — | `-0.25` (`dt`-comp.) | G1 Add | Flat straight-walking left/right swing symmetry penalty; resets memory on obstacles/turns |
 | `stumble` | $\mathbb{I}(\exists f : \|F_{xy}^f\| > 5 \|F_z^f\| \land \|F_{xy}^f\| > 1)$ | `-10.0` | `-10.0` | Exact | Includes `1 N` horizontal noise floor |
 

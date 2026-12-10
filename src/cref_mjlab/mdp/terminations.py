@@ -56,8 +56,9 @@ def heading_deviation_exceeded(
   asset: Entity = env.scene[asset_cfg.name]
   cmd = command_term.command
   is_moving = torch.norm(cmd[:, :2], dim=-1) >= min_cmd_speed
+  is_heading = command_term.is_heading_env
   heading_err = torch.abs(wrap_to_pi(asset.data.heading_w - command_term.heading_target))
-  return is_moving & (heading_err > max_heading_error_rad)
+  return is_moving & is_heading & (heading_err > max_heading_error_rad)
 
 
 class StallTermination(ManagerTermBase):

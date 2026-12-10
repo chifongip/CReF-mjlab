@@ -47,7 +47,7 @@ Verify all four invariants before editing any reward weight, kernel, or command 
 | `hip_pos` / `ankle_pos` | `-7.0` / `-10.0` | **`-1.5`** / **`-2.0`** + `hip_yaw_straight = -10.0` (`±0.12 rad` deadband when `\|wz_cmd\| < 0.2`) | Unlocks `hip_roll` and turning `hip_yaw` while preventing duck-footed (`> ±7°`) splay during straight walking/standing. |
 | `joint_vel` | `-1e-3` | **`-3e-4`** (`3×` = **`-9e-4`** on flat via `terrain_scan`) | Restores paper-strength energy regularization on flat ground (suppressing exaggerated high-stepping) while relaxing `3×` on stairs/gaps/platforms (`1.0 m` ahead via `terrain_scan`) so obstacle leg swings are unhindered. |
 | `PPO entropy_coef` | *(Unspecified)* | **`0.002`** | Prevents `Policy/mean_std` from stalling at `0.41–0.50` on obstacle returns (as occurred at `0.01` and `0.005`), cutting yaw/action jitter. |
-| Terrain command & spawn | *(Unspecified)* | `lin_vel_x = (0.4, 1.0)`, tile-axis heading `±15°`, `10%` in-place turning (`vx=0, \|wz\| ∈ [0.3, 1.0]`), `0.6 m` back-offset | Eliminates low-speed stalling, oblique `1.41×` corner gaps, and mid-turn arrivals while explicitly training in-place yaw turning on the central flat pad. |
+| Terrain command & spawn | *(Unspecified)* | `lin_vel_x = (0.4, 1.0)`, tile-axis heading `±15°`, `10%` in-place turning (`vx=0, \|wz\| ∈ [0.3, 1.0]`), `flat` column `50%` free curved (`wz ∈ [-1.0, 1.0]`, `is_heading_env=False`), `0.6 m` back-offset | Eliminates low-speed stalling, oblique `1.41×` corner gaps, and mid-turn arrivals while training in-place yaw turning and full flat curved walking (`heading_deviation` and `cos_gate` gated on `is_heading_env`). |
 
 ---
 

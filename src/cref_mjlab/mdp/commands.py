@@ -134,6 +134,20 @@ class CReFTerrainVelocityCommand(CReFVelocityCommand):
     self._use_spawn_heading = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
     self.is_turn_in_place_env = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
+  def _flat_column_mask(self, env_ids: torch.Tensor) -> torch.Tensor:
+    """Return [len(env_ids)] boolean mask for envs assigned to the 'flat' terrain column."""
+    terrain = getattr(self._env.scene, "terrain", None)
+    if terrain is None or terrain.cfg.terrain_generator is None:
+      return torch.zeros(len(env_ids), dtype=torch.bool, device=self.device)
+    sub_names = list(terrain.cfg.terrain_generator.sub_terrains.keys())
+    if "flat" not in sub_names:
+      return torch.zeros(len(env_ids), dtype=torch.bool, device=self.device)
+    terrain_types = getattr(terrain, "terrain_types", None)
+    if terrain_types is None:
+      return torch.zeros(len(env_ids), dtype=torch.bool, device=self.device)
+    flat_col = sub_names.index("flat")
+    return terrain_types[env_ids] == flat_col
+
   def _spawn_heading_from_qpos(self, env_ids: torch.Tensor) -> torch.Tensor:
     # Derived kinematics are stale right after reset events; read orientation from qpos.
     quat_w = self._env.sim.data.qpos[env_ids][:, self.robot.indexing.free_joint_q_adr[3:7]]
@@ -169,10 +183,27 @@ class CReFTerrainVelocityCommand(CReFVelocityCommand):
       self.heading_target[env_ids] = wrap_to_pi(target)
       self._use_spawn_heading[env_ids] = False
 
-    # Episode-locked in-place turning envs: stay on the flat central spawn pad (vx = vy = 0)
-    # and track a direct yaw-rate command bypassing closed-loop heading_command.
+    # Flat-column free curved-walking resamples: sample direct yaw-rate commands in
+    # ranges.ang_vel_z while keeping ranges.lin_vel_x (vx in [0.4, 1.0]), bypassing
+    # closed-loop heading_command for rel_flat_curved_envs of non-standing, non-turn envs.
     lo_wz, hi_wz = self.cfg.ranges.ang_vel_z
     max_wz = max(abs(lo_wz), abs(hi_wz))
+    if self.cfg.rel_flat_curved_envs > 0.0 and max_wz > 0.0:
+      flat_mask = self._flat_column_mask(env_ids)
+      eligible = flat_mask & (~self.is_standing_env[env_ids]) & (~self.is_turn_in_place_env[env_ids])
+      curved_mask = eligible & (
+        torch.rand(len(env_ids), device=self.device) < self.cfg.rel_flat_curved_envs
+      )
+      curved_ids = env_ids[curved_mask]
+      if len(curved_ids) > 0:
+        self.is_heading_env[curved_ids] = False
+        self.is_world_env[curved_ids] = False
+        self.vel_command_b[curved_ids, 2] = torch.empty(
+          len(curved_ids), device=self.device
+        ).uniform_(lo_wz, hi_wz)
+
+    # Episode-locked in-place turning envs: stay on the flat central spawn pad (vx = vy = 0)
+    # and track a direct yaw-rate command bypassing closed-loop heading_command.
     turn_ids = env_ids[self.is_turn_in_place_env[env_ids]]
     if len(turn_ids) > 0 and max_wz >= self.cfg.turn_in_place_min_wz:
       self.is_standing_env[turn_ids] = False
@@ -201,6 +232,8 @@ class CReFTerrainVelocityCommandCfg(CReFVelocityCommandCfg):
   """Fraction of episodes assigned to in-place yaw turning (vx = 0, |wz| >= min_wz)."""
   turn_in_place_min_wz: float = 0.3
   """Minimum yaw-rate magnitude (rad/s) for in-place turning episodes."""
+  rel_flat_curved_envs: float = 0.50
+  """Fraction of moving resamples on the 'flat' column using direct yaw-rate curved walking."""
 
   def build(self, env: ManagerBasedRlEnv) -> CReFTerrainVelocityCommand:
     return CReFTerrainVelocityCommand(self, env)
@@ -225,6 +258,7 @@ def make_cref_terrain_command_cfg() -> CReFTerrainVelocityCommandCfg:
     heading_jitter_rad=math.radians(15.0),
     rel_turn_in_place_envs=0.10,
     turn_in_place_min_wz=0.3,
+    rel_flat_curved_envs=0.50,
     debug_vis=True,
     ranges=UniformVelocityCommandCfg.Ranges(
       lin_vel_x=(0.4, 1.0),
