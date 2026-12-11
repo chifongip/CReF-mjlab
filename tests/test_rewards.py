@@ -12,6 +12,7 @@ from cref_mjlab.mdp.rewards import (
   FeetAirTimeReward,
   FeetContactReward,
   FeetSwingClearanceReward,
+  FlatExcessSwingHeightPenalty,
   FootImpactAccReward,
   FootImpactVelReward,
   fcqr_foothold_penalty,
@@ -361,6 +362,7 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "torso_orientation",
     "feet_contact",
     "feet_swing_clearance",
+    "flat_swing_height",
     "feet_y_distance",
     "foothold_placement",
     "foot_edge_contact",
@@ -392,6 +394,14 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["feet_air_time"].params["threshold_s"] == pytest.approx(0.4)
   assert cfg.rewards["feet_air_time"].params["max_air_time_s"] == pytest.approx(0.9)
   assert cfg.rewards["feet_air_time"].params["overshoot_weight"] == pytest.approx(0.5)
+  assert cfg.rewards["feet_air_time"].params["flat_threshold_s"] == pytest.approx(0.28)
+  assert cfg.rewards["feet_air_time"].params["flat_max_air_time_s"] == pytest.approx(0.42)
+  assert cfg.rewards["feet_air_time"].params["flat_overshoot_weight"] == pytest.approx(1.0)
+  assert cfg.rewards["feet_air_time"].params["flat_scale"] == pytest.approx(1.4)
+  assert cfg.rewards["feet_swing_clearance"].params["flat_decay_end_m"] == pytest.approx(0.14)
+  assert cfg.rewards["flat_swing_height"].weight == pytest.approx(-5.0)
+  assert cfg.rewards["flat_swing_height"].params["max_height_m"] == pytest.approx(0.11)
+  assert cfg.rewards["flat_gait_symmetry"].weight == pytest.approx(-0.50)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.04)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
@@ -420,7 +430,6 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["foot_slip"].weight == pytest.approx(-1.0)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["lin_vel_z"].params["flat_scale"] == pytest.approx(2.5)
-  assert cfg.rewards["flat_gait_symmetry"].weight == pytest.approx(-0.25)
   assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.2)
   assert cfg.rewards["feet_swing_clearance"].params["target_height_m"] == pytest.approx(0.08)
   assert cfg.rewards["feet_swing_clearance"].params["flat_target_height_m"] == pytest.approx(0.04)
@@ -989,3 +998,157 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
     sym(mock_env)  # type: ignore[arg-type]
   contact.data.force = planted
   assert sym(mock_env)[0].item() == pytest.approx(0.0)  # type: ignore[arg-type]
+
+
+def test_flat_excess_swing_height_penalty() -> None:
+  """FlatExcessSwingHeightPenalty penalizes >max_height_m linearly on flat only."""
+  from types import SimpleNamespace
+
+  scan_hits = torch.zeros(3, 4, 3)
+  scan_hits[1, 2:, 2] = 0.16  # env 1: stairs
+  scan_dists = torch.ones(3, 4)
+  scan_dists[2, 3] = -1.0  # env 2: gap ray miss
+  scan = SimpleNamespace(data=SimpleNamespace(hit_pos_w=scan_hits, distances=scan_dists))
+
+  foot_pc = SimpleNamespace(
+    _local_offsets=torch.tensor([[0.0, 0.0, 0.0], [0.20, 0.0, 0.0]]),
+    num_rays_per_frame=2,
+    data=SimpleNamespace(
+      hit_pos_w=torch.zeros(3, 4, 3),
+      distances=torch.ones(3, 4),
+    ),
+  )
+
+  robot = SimpleNamespace(
+    find_sites=lambda names, preserve_order=True: ([0, 1], list(names)),
+    data=SimpleNamespace(
+      site_pos_w=torch.tensor([[[0.0, 0.12, 0.08], [0.0, -0.12, 0.0]]] * 3),
+    ),
+  )
+
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]] * 3)
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]] * 3)
+  contact = SimpleNamespace(data=SimpleNamespace(force=planted.clone()))
+  cmd = torch.tensor([[0.6, 0.0, 0.0]] * 3)
+
+  mock_env = SimpleNamespace(
+    num_envs=3,
+    device="cpu",
+    step_dt=0.02,
+    scene={
+      "robot": robot,
+      "terrain_scan": scan,
+      "foot_pointcloud": foot_pc,
+      "feet_ground_contact": contact,
+    },
+    command_manager=SimpleNamespace(get_command=lambda name: cmd),
+  )
+
+  term = FlatExcessSwingHeightPenalty(
+    SimpleNamespace(
+      params={
+        "max_height_m": 0.11,
+        "window_x_min": -0.08,
+        "window_x_max": 0.35,
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+
+  # Double-support and 1-step micro-unload produce 0.0 (2-step OR contact_filt).
+  assert torch.allclose(term(mock_env), torch.zeros(3))  # type: ignore[arg-type]
+  contact.data.force = left_air
+  robot.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.25], [0.0, -0.12, 0.0]]] * 3)
+  assert torch.allclose(term(mock_env), torch.zeros(3))  # type: ignore[arg-type]
+
+  # Sustained single-support at 0.25 m: only flat env 0 is penalized (0.25 - 0.11 = 0.14 m).
+  assert torch.allclose(term(mock_env), torch.tensor([0.14, 0.0, 0.0]), atol=1e-5)  # type: ignore[arg-type]
+
+  # Non-vanishing linear gradient: 0.30 m gives 0.19 m (higher than 0.25 m).
+  robot.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.30], [0.0, -0.12, 0.0]]] * 3)
+  assert torch.allclose(term(mock_env), torch.tensor([0.19, 0.0, 0.0]), atol=1e-5)  # type: ignore[arg-type]
+
+  # Natural flat lift (0.11 m) and in-place turning lift (0.08 m, vx=0, wz=0.6) pay 0.0.
+  robot.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.11], [0.0, -0.12, 0.0]]] * 3)
+  assert torch.allclose(term(mock_env), torch.zeros(3), atol=1e-5)  # type: ignore[arg-type]
+  cmd = torch.tensor([[0.0, 0.0, 0.6]] * 3)
+  robot.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.08], [0.0, -0.12, 0.0]]] * 3)
+  assert torch.allclose(term(mock_env), torch.zeros(3), atol=1e-5)  # type: ignore[arg-type]
+
+  # Standing command (||u_cmd|| < 0.1) pays 0.0 even if foot is high.
+  cmd = torch.tensor([[0.0, 0.0, 0.0]] * 3)
+  robot.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.25], [0.0, -0.12, 0.0]]] * 3)
+  assert torch.allclose(term(mock_env), torch.zeros(3), atol=1e-5)  # type: ignore[arg-type]
+
+
+def test_feet_air_time_flat_adaptive_deadband() -> None:
+  """FeetAirTimeReward uses tighter [0.28, 0.42] s scaled deadband on flat and [0.40, 0.90] s on obstacles."""
+  from types import SimpleNamespace
+
+  scan_hits = torch.zeros(3, 4, 3)
+  scan_hits[1, 2:, 2] = 0.16  # env 1: stairs
+  scan_dists = torch.ones(3, 4)
+  scan_dists[2, 3] = -1.0  # env 2: gap ray miss
+  scan = SimpleNamespace(data=SimpleNamespace(hit_pos_w=scan_hits, distances=scan_dists))
+
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]] * 3)
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -200.0]]] * 3)
+  contact = SimpleNamespace(data=SimpleNamespace(force=planted.clone()))
+  cmd = torch.tensor([[0.8, 0.0, 0.0]] * 3)
+
+  mock_env = SimpleNamespace(
+    num_envs=3,
+    device="cpu",
+    step_dt=0.02,
+    scene={"terrain_scan": scan, "feet_ground_contact": contact},
+    command_manager=SimpleNamespace(get_command=lambda name: cmd),
+  )
+
+  term = FeetAirTimeReward(
+    SimpleNamespace(
+      params={
+        "threshold_s": 0.40,
+        "max_air_time_s": 0.90,
+        "overshoot_weight": 0.5,
+        "flat_threshold_s": 0.28,
+        "flat_max_air_time_s": 0.42,
+        "flat_overshoot_weight": 1.0,
+        "flat_scale": 1.4,
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+
+  def _run_swing(air_steps: int) -> torch.Tensor:
+    term.reset()
+    contact.data.force = planted
+    term(mock_env)  # type: ignore[arg-type]
+    contact.data.force = left_air
+    for _ in range(air_steps):
+      term(mock_env)  # type: ignore[arg-type]
+    contact.data.force = planted
+    return term(mock_env)  # type: ignore[arg-type]
+
+  # 11 air steps = 0.22 s: flat pays 1.4*(0.28-0.22)/dt; obstacles pay (0.40-0.22)/dt.
+  pen_short = _run_swing(11)
+  assert torch.allclose(
+    pen_short,
+    torch.tensor([1.4 * 0.06 / 0.02, 0.18 / 0.02, 0.18 / 0.02]),
+    atol=1e-4,
+  )
+
+  # 16 air steps = 0.32 s: inside flat [0.28, 0.42] s (0.0); obstacles pay (0.40-0.32)/dt.
+  pen_mid = _run_swing(16)
+  assert torch.allclose(
+    pen_mid,
+    torch.tensor([0.0, 0.08 / 0.02, 0.08 / 0.02]),
+    atol=1e-4,
+  )
+
+  # 24 air steps = 0.48 s: exceeds flat max 0.42 s (1.4*1.0*0.06/dt); obstacles pay 0.0.
+  pen_long = _run_swing(24)
+  assert torch.allclose(
+    pen_long,
+    torch.tensor([1.4 * 0.06 / 0.02, 0.0, 0.0]),
+    atol=1e-4,
+  )

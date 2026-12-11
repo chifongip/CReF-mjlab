@@ -395,6 +395,107 @@ class FeetSwingClearanceReward(ManagerTermBase):
     return is_moving * (single_contact & progressing).float() * clearance
 
 
+class FlatExcessSwingHeightPenalty(ManagerTermBase):
+  """Dense penalty for excessive swing-foot height on verified flat terrain.
+
+  On flat terrain (``_is_flat_terrain``) with no rising obstacle ahead, penalizes
+  any single-support swinging foot sole exceeding ``max_height_m`` above
+  ``ref_z = max(terrain_z, stance_z)``:
+
+      I_moving * I_single * I_flat * sum_f I_swing^f * I(~obstacle_ahead^f)
+        * max(z_sole^f - ref_z^f - max_height_m, 0)
+
+  Unlike the upper decay in ``FeetSwingClearanceReward`` (which saturates at 0.0
+  with zero gradient past ``flat_decay_end_m``), this term provides a non-vanishing
+  linear downward gradient everywhere above ``max_height_m`` while remaining strictly
+  zero for natural 4-11 cm flat swings, in-place turning lifts, standing, and all
+  obstacle terrains (stairs, gaps, platforms). Uses the same 2-step OR
+  ``contact_filt`` as ``FeetContactReward``.
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.sensor_name: str = str(params.get("sensor_name", "feet_ground_contact"))
+    self.command_name: str = str(params.get("command_name", "twist"))
+    self.ray_sensor_name: str = str(params.get("ray_sensor_name", "foot_pointcloud"))
+    self.flat_ray_sensor_name: str = str(params.get("flat_ray_sensor_name", "terrain_scan"))
+    self.flat_height_tol: float = float(params.get("flat_height_tol", 0.04))
+    self.obstacle_height_thresh_m: float = float(
+      params.get("obstacle_height_thresh_m", 0.02)
+    )
+    self.max_height_m: float = float(params.get("max_height_m", 0.11))
+    self.u_s: float = float(params.get("u_s", 0.1))
+    self.window_x_min: float = float(params.get("window_x_min", -0.08))
+    self.window_x_max: float = float(params.get("window_x_max", 0.35))
+    self.force_threshold: float = float(params.get("force_threshold", 1.0))
+    if self.max_height_m <= 0.0:
+      raise ValueError("max_height_m must be strictly positive.")
+    if self.window_x_max < self.window_x_min:
+      raise ValueError("window_x_max must be >= window_x_min.")
+
+    self.robot: Entity = env.scene["robot"]
+    site_ids, _ = self.robot.find_sites(
+      ("left_foot_center", "right_foot_center"), preserve_order=True
+    )
+    self.site_ids = torch.tensor(site_ids, dtype=torch.long, device=self.device)
+
+    ray_sensor: RayCastSensor = env.scene[self.ray_sensor_name]
+    offsets = ray_sensor._local_offsets  # [N, 3] foot-yaw-frame ray offsets
+    local_x = offsets[:, 0].to(self.device)
+    self.window_mask = (local_x >= self.window_x_min - 1e-4) & (
+      local_x <= self.window_x_max + 1e-4
+    )
+    if not bool(self.window_mask.any()):
+      raise ValueError(
+        f"No '{self.ray_sensor_name}' rays fall in x in [{self.window_x_min}, {self.window_x_max}]."
+      )
+    self.n_rays: int = int(ray_sensor.num_rays_per_frame)
+    self._prev_raw_contact = torch.zeros(
+      self.num_envs, 2, dtype=torch.bool, device=self.device
+    )
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      env_ids = slice(None)
+    self._prev_raw_contact[env_ids] = False
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    sensor: ContactSensor = env.scene[self.sensor_name]
+    force = sensor.data.force
+    assert force is not None
+    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
+    in_contact = raw_contact | self._prev_raw_contact
+    self._prev_raw_contact.copy_(raw_contact)
+
+    is_flat = _is_flat_terrain(env, self.flat_ray_sensor_name, self.flat_height_tol)
+    if is_flat is None:
+      return torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+
+    single_contact = in_contact.sum(dim=-1) == 1
+    swing = (~in_contact).float()  # [B, 2]
+
+    ray_data = env.scene[self.ray_sensor_name].data
+    hits_z = ray_data.hit_pos_w[..., 2].view(self.num_envs, 2, self.n_rays)
+    dists = ray_data.distances.view(self.num_envs, 2, self.n_rays)
+    valid = (dists >= 0.0) & self.window_mask
+    terrain_z = torch.where(valid, hits_z, torch.full_like(hits_z, -torch.inf)).amax(dim=-1)
+    sole_z = self.robot.data.site_pos_w[:, self.site_ids, 2]  # [B, 2]
+    stance_z = (sole_z * in_contact.float()).sum(dim=-1, keepdim=True)
+    ref_z = torch.maximum(terrain_z, stance_z)
+
+    obstacle_ahead = terrain_z > (stance_z + self.obstacle_height_thresh_m)
+    excess_m = torch.clamp(sole_z - ref_z - self.max_height_m, min=0.0)
+    active_swing = swing * is_flat.unsqueeze(-1).float() * (~obstacle_ahead).float()
+    total_excess = (excess_m * active_swing).sum(dim=-1)
+
+    cmd = env.command_manager.get_command(self.command_name)
+    assert cmd is not None
+    is_moving = (torch.norm(cmd, dim=-1) >= self.u_s).float()
+    return is_moving * single_contact.float() * total_excess
+
+
 def feet_y_distance_exp(
   env: ManagerBasedRlEnv,
   target_y: float = TARGET_FEET_Y_DISTANCE,
@@ -543,6 +644,33 @@ class FeetAirTimeReward(ManagerTermBase):
     self.threshold_s: float = float(params.get("threshold_s", 0.4))
     self.max_air_time_s: float = float(params.get("max_air_time_s", 0.9))
     self.overshoot_weight: float = float(params.get("overshoot_weight", 0.5))
+    raw_flat_thresh = params.get("flat_threshold_s", None)
+    raw_flat_max = params.get("flat_max_air_time_s", None)
+    raw_flat_over = params.get("flat_overshoot_weight", None)
+    self.flat_threshold_s: float | None = (
+      float(raw_flat_thresh) if raw_flat_thresh is not None else None
+    )
+    self.flat_max_air_time_s: float | None = (
+      float(raw_flat_max) if raw_flat_max is not None else None
+    )
+    self.flat_overshoot_weight: float | None = (
+      float(raw_flat_over) if raw_flat_over is not None else None
+    )
+    self.flat_scale: float = float(params.get("flat_scale", 1.0))
+    self.flat_ray_sensor_name: str = str(params.get("flat_ray_sensor_name", "terrain_scan"))
+    self.flat_height_tol: float = float(params.get("flat_height_tol", 0.04))
+    if (
+      self.flat_threshold_s is not None
+      and self.flat_max_air_time_s is not None
+      and self.flat_max_air_time_s < self.flat_threshold_s
+    ):
+      raise ValueError("flat_max_air_time_s must be >= flat_threshold_s.")
+    self._use_flat_adapt: bool = (
+      self.flat_threshold_s is not None
+      or self.flat_max_air_time_s is not None
+      or self.flat_overshoot_weight is not None
+      or self.flat_scale != 1.0
+    )
     self.force_threshold: float = float(params.get("force_threshold", 1.0))
     self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
@@ -567,9 +695,41 @@ class FeetAirTimeReward(ManagerTermBase):
     first_contact = (self._air_time > 0.0) & contact_filt & self._has_prev.unsqueeze(-1)
     # Increment air time before touchdown scoring so the 1-step contact_filt delay is compensated.
     self._air_time = self._air_time + env.step_dt
-    shortfall = torch.clamp(self.threshold_s - self._air_time, min=0.0)
-    overshoot = torch.clamp(self._air_time - self.max_air_time_s, min=0.0)
-    penalty = shortfall + self.overshoot_weight * overshoot
+    eff_thresh: torch.Tensor | float = self.threshold_s
+    eff_max: torch.Tensor | float = self.max_air_time_s
+    eff_over_w: torch.Tensor | float = self.overshoot_weight
+    eff_scale: torch.Tensor | float = 1.0
+    if self._use_flat_adapt:
+      is_flat = _is_flat_terrain(env, self.flat_ray_sensor_name, self.flat_height_tol)
+      if is_flat is not None:
+        is_flat_col = is_flat.unsqueeze(-1)
+        if self.flat_threshold_s is not None:
+          eff_thresh = torch.where(
+            is_flat_col,
+            torch.full_like(self._air_time, self.flat_threshold_s),
+            torch.full_like(self._air_time, self.threshold_s),
+          )
+        if self.flat_max_air_time_s is not None:
+          eff_max = torch.where(
+            is_flat_col,
+            torch.full_like(self._air_time, self.flat_max_air_time_s),
+            torch.full_like(self._air_time, self.max_air_time_s),
+          )
+        if self.flat_overshoot_weight is not None:
+          eff_over_w = torch.where(
+            is_flat_col,
+            torch.full_like(self._air_time, self.flat_overshoot_weight),
+            torch.full_like(self._air_time, self.overshoot_weight),
+          )
+        if self.flat_scale != 1.0:
+          eff_scale = torch.where(
+            is_flat_col,
+            torch.full_like(self._air_time, self.flat_scale),
+            torch.ones_like(self._air_time),
+          )
+    shortfall = torch.clamp(eff_thresh - self._air_time, min=0.0)
+    overshoot = torch.clamp(self._air_time - eff_max, min=0.0)
+    penalty = eff_scale * (shortfall + eff_over_w * overshoot)
     val = torch.sum(penalty * first_contact.float(), dim=-1)
     if self.command_name is not None:
       cmd = env.command_manager.get_command(self.command_name)
