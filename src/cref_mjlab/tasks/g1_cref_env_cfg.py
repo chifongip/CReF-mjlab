@@ -483,6 +483,11 @@ def make_g1_cref_env_cfg(
       params={
         "ray_sensor_name": "foot_pointcloud",
         "contact_sensor_name": "feet_ground_contact",
+        # G1 sole spans x in [-0.104, 0.102] m and y in [-0.036, 0.036] m about the
+        # foot-center site; on the 0.04 m grid this selects a 5 x 3 = 15-ray footprint.
+        "footprint_x_range": (-0.10, 0.10),
+        "footprint_y_range": (-0.04, 0.04),
+        "drop_only": True,
       },
     )
 

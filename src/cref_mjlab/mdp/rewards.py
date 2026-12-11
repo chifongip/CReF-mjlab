@@ -1252,11 +1252,19 @@ def fcqr_foothold_penalty(
   edge_height_diff: float = 0.05,
   force_threshold: float = 5.0,
   foot_radius: float = 0.12,
+  footprint_x_range: tuple[float, float] | None = None,
+  footprint_y_range: tuple[float, float] | None = None,
+  drop_only: bool = False,
 ) -> torch.Tensor:
   """BeamDojo-style Foot Contact Quality Reward (FCQR) baseline for Fig. 4 comparison.
 
   Penalizes contacting feet whose local downward ray samples within ``foot_radius``
   deviate sharply from the foot center height (overhanging or step-edge contacts).
+
+  When ``footprint_x_range``/``footprint_y_range`` are given, the circular ``foot_radius``
+  mask is replaced by the foot-yaw-frame sole rectangle (relative to the foot-center site).
+  With ``drop_only=True``, only unsupported samples (terrain more than ``edge_height_diff``
+  below the sole, or ray misses) count, so adjacent rising risers are not penalized.
   """
   contact_sensor: ContactSensor = env.scene[contact_sensor_name]
   force = contact_sensor.data.force
@@ -1270,14 +1278,24 @@ def fcqr_foothold_penalty(
   frame_z = ray_sensor.data.frame_pos_w[:, :, 2].unsqueeze(-1)  # [B, 2, 1]
 
   # Local near-foot points (miss rays treated as deep drop).
+  rel_z = (frame_z - hits_z) if drop_only else torch.abs(hits_z - frame_z)
   dz = torch.where(
     dists >= 0.0,
-    torch.abs(hits_z - frame_z),
+    rel_z,
     torch.full_like(hits_z, edge_height_diff * 2.0),
   )
   local_offsets = getattr(ray_sensor, "_local_offsets", None)
   if local_offsets is not None:
-    foot_ray_mask = torch.linalg.norm(local_offsets[:, :2], dim=-1) <= (foot_radius + 1e-4)
+    if footprint_x_range is not None and footprint_y_range is not None:
+      ox, oy = local_offsets[:, 0], local_offsets[:, 1]
+      foot_ray_mask = (
+        (ox >= footprint_x_range[0] - 1e-4)
+        & (ox <= footprint_x_range[1] + 1e-4)
+        & (oy >= footprint_y_range[0] - 1e-4)
+        & (oy <= footprint_y_range[1] + 1e-4)
+      )
+    else:
+      foot_ray_mask = torch.linalg.norm(local_offsets[:, :2], dim=-1) <= (foot_radius + 1e-4)
     if bool(foot_ray_mask.any()):
       dz = dz[:, :, foot_ray_mask]
   bad_ratio = (dz > edge_height_diff).float().mean(dim=-1)  # [B, 2]

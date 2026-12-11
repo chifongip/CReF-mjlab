@@ -889,3 +889,65 @@ def test_elevated_raycast_hits_stairs_and_platform_and_foothold_reward_fires() -
   assert step2_valid.any(dim=-1).all(), "Expected Step +2 (-0.40 m) candidates on hard stair descent"
   assert not step3_valid.any(), "Step +3 (-0.60 m) plunge must remain rejected by recess_margin=0.55"
   desc_env.close()
+
+
+def test_foot_edge_contact_sole_rectangle_drop_only() -> None:
+  """Sole-rectangle drop-only edge penalty vs. legacy circular |dz| FCQR on the 43x7 grid."""
+  from cref_mjlab.mdp.rewards import fcqr_foothold_penalty
+
+  res = 0.04
+  xs = torch.arange(-0.84, 0.84 + res * 0.5, res, dtype=torch.float32) + 0.76
+  ys = torch.arange(-0.12, 0.12 + res * 0.5, res, dtype=torch.float32)
+  gx, gy = torch.meshgrid(xs, ys, indexing="xy")
+  offsets = torch.stack([gx.flatten(), gy.flatten(), torch.full_like(gx.flatten(), 1.5)], dim=-1)
+  n_rays = offsets.shape[0]
+  rel_x = offsets[:, 0]
+
+  # 3 envs, left foot in contact only, foot-center site at z = 0.
+  # env 0: stairs_down toe overhang (terrain drops 0.15 m for x > 0.03 m).
+  # env 1: stairs_up toe 2 cm from next riser (terrain rises 0.15 m for x > 0.12 m).
+  # env 2: flat ground.
+  hits_z = torch.zeros(3, 2, n_rays)
+  hits_z[0, 0] = torch.where(rel_x > 0.03, -0.15, 0.0)
+  hits_z[1, 0] = torch.where(rel_x > 0.11, 0.15, 0.0)
+  hit_pos_w = torch.zeros(3, 2 * n_rays, 3)
+  hit_pos_w[..., 2] = hits_z.view(3, 2 * n_rays)
+  force = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, 0.0]]] * 3)
+  env = SimpleNamespace(
+    num_envs=3,
+    scene={
+      "feet_ground_contact": SimpleNamespace(data=SimpleNamespace(force=force)),
+      "foot_pointcloud": SimpleNamespace(
+        num_rays_per_frame=n_rays,
+        _local_offsets=offsets,
+        data=SimpleNamespace(
+          hit_pos_w=hit_pos_w,
+          distances=torch.ones(3, 2 * n_rays),
+          frame_pos_w=torch.zeros(3, 2, 3),
+        ),
+      ),
+    },
+  )
+
+  rect = fcqr_foothold_penalty(
+    env,  # type: ignore[arg-type]
+    footprint_x_range=(-0.10, 0.10),
+    footprint_y_range=(-0.04, 0.04),
+    drop_only=True,
+  )
+  # Rectangle covers x in {-0.08..0.08} x y in {-0.04, 0, 0.04}: overhang rays x in {0.04, 0.08}.
+  assert torch.allclose(rect, torch.tensor([2.0 / 5.0, 0.0, 0.0]), atol=1e-5)
+
+  legacy = fcqr_foothold_penalty(env)  # type: ignore[arg-type]
+  # Legacy 28-ray circle: overhang rays x=0.04 (5), 0.08 (5), 0.12 (1); rising riser at x=0.12.
+  assert torch.allclose(legacy, torch.tensor([11.0 / 28.0, 1.0 / 28.0, 0.0]), atol=1e-5)
+
+  # Ray misses under the sole count as unsupported drops.
+  env.scene["foot_pointcloud"].data.distances[2, : n_rays][rel_x < -0.05] = -1.0
+  rect_miss = fcqr_foothold_penalty(
+    env,  # type: ignore[arg-type]
+    footprint_x_range=(-0.10, 0.10),
+    footprint_y_range=(-0.04, 0.04),
+    drop_only=True,
+  )
+  assert rect_miss[2].item() == pytest.approx(1.0 / 5.0, abs=1e-5)
