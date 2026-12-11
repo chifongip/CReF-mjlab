@@ -438,6 +438,7 @@ def make_g1_cref_env_cfg(
         "min_air_time_s": 0.15,
         "knee_deadband_rad": 0.05,
         "hip_deadband_rad": 0.05,
+        "ankle_deadband_rad": 0.05,
         "air_deadband_s": 0.03,
         "air_weight": 2.0,
         "force_threshold": 5.0,
