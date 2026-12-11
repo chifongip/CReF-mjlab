@@ -173,11 +173,19 @@ class CReFTerrainVelocityCommand(CReFVelocityCommand):
     super()._resample_command(env_ids)
     if len(env_ids) == 0:
       return
+    flat_mask = self._flat_column_mask(env_ids)
     if self.cfg.heading_command:
       jitter = torch.empty(len(env_ids), device=self.device).uniform_(
         -self.cfg.heading_jitter_rad, self.cfg.heading_jitter_rad
       )
-      target = self.episode_axis[env_ids] + jitter
+      # On obstacle columns, keep heading aligned to the episode tile axis so concentric
+      # rings are crossed head-on. On the flat column, anchor mid-episode resamples to
+      # the robot's current heading so switching from free curved walking back to straight
+      # walking continues smoothly without triggering heading_deviation or cos_gate drops.
+      base_heading = torch.where(
+        flat_mask, self.robot.data.heading_w[env_ids], self.episode_axis[env_ids]
+      )
+      target = base_heading + jitter
       use_spawn = self._use_spawn_heading[env_ids]
       target = torch.where(use_spawn, self._spawn_heading[env_ids], target)
       self.heading_target[env_ids] = wrap_to_pi(target)
@@ -189,7 +197,6 @@ class CReFTerrainVelocityCommand(CReFVelocityCommand):
     lo_wz, hi_wz = self.cfg.ranges.ang_vel_z
     max_wz = max(abs(lo_wz), abs(hi_wz))
     if self.cfg.rel_flat_curved_envs > 0.0 and max_wz > 0.0:
-      flat_mask = self._flat_column_mask(env_ids)
       eligible = flat_mask & (~self.is_standing_env[env_ids]) & (~self.is_turn_in_place_env[env_ids])
       curved_mask = eligible & (
         torch.rand(len(env_ids), device=self.device) < self.cfg.rel_flat_curved_envs

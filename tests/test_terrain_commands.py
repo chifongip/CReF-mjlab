@@ -141,3 +141,63 @@ def test_tile_axis_spawn_and_heading_in_terrain_env() -> None:
     assert torch.isfinite(rewards).all()
   assert torch.isfinite(env.reward_manager._episode_sums["feet_swing_clearance"]).all()
   env.close()
+
+
+def test_flat_curved_to_straight_resample_anchors_current_heading() -> None:
+  """Flat mid-episode resample anchors heading_target to current heading, avoiding 75-deg termination."""
+  from mjlab.tasks.registry import load_env_cfg
+
+  import cref_mjlab.tasks  # noqa: F401
+  from cref_mjlab.mdp.terminations import heading_deviation_exceeded
+
+  # Verify play=True keeps num_cols aligned with all 5 sub-terrains (including 'flat').
+  play_cfg = load_env_cfg("CReF-G1-Full", play=True)
+  tg = play_cfg.scene.terrain.terrain_generator
+  assert tg is not None
+  assert tg.num_cols == len(tg.sub_terrains) == 5
+
+  cfg = make_cref_terrain_command_cfg()
+  cfg.rel_standing_envs = 0.0
+  cfg.rel_turn_in_place_envs = 0.0
+  cfg.rel_flat_curved_envs = 0.0  # force straight resample after curved turn
+
+  # Env 0: obstacle column (col 0); Env 1: flat column (col 4).
+  spawn_yaw = torch.tensor([0.0, 0.0])
+  env = _make_mock_env(spawn_yaw)
+  terrain = SimpleNamespace(
+    cfg=SimpleNamespace(
+      terrain_generator=SimpleNamespace(
+        sub_terrains={
+          "stairs_up": None,
+          "stairs_down": None,
+          "gap": None,
+          "platform": None,
+          "flat": None,
+        }
+      )
+    ),
+    terrain_types=torch.tensor([0, 4]),
+  )
+  class _MockScene(dict):
+    def __init__(self, items: dict, terr: SimpleNamespace) -> None:
+      super().__init__(items)
+      self.terrain = terr
+
+  env.scene = _MockScene({"robot": env.scene["robot"]}, terrain)
+  term = cfg.build(env)  # type: ignore[arg-type]
+  term.reset(torch.arange(2))
+
+  # Simulate flat env 1 turning 160 deg during a curved segment, while obstacle env 0 drifts 30 deg.
+  turned_heading = torch.tensor([math.radians(30.0), math.radians(160.0)])
+  env.scene["robot"].data.heading_w = turned_heading
+  term._resample_command(torch.arange(2))
+
+  # Obstacle env 0 stays anchored to episode_axis (0 deg +- 15 deg).
+  assert abs(wrap_to_pi(term.heading_target[0] - 0.0).item()) <= _JITTER + 1e-5
+  # Flat env 1 anchors to its current heading (160 deg +- 15 deg), so heading_deviation is False.
+  assert abs(wrap_to_pi(term.heading_target[1] - math.radians(160.0)).item()) <= _JITTER + 1e-5
+
+  env.command_manager = SimpleNamespace(get_term=lambda name: term)
+  term._resolve_command(turned_heading)
+  dev = heading_deviation_exceeded(env, command_name="twist")  # type: ignore[arg-type]
+  assert not bool(dev[1].item())

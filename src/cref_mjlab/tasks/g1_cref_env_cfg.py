@@ -680,6 +680,8 @@ def make_g1_cref_env_cfg(
     if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
       cfg.scene.terrain.terrain_generator.curriculum = False
       cfg.scene.terrain.terrain_generator.num_rows = 4
-      cfg.scene.terrain.terrain_generator.num_cols = 4
+      cfg.scene.terrain.terrain_generator.num_cols = len(
+        cfg.scene.terrain.terrain_generator.sub_terrains
+      )
 
   return cfg
