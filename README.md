@@ -2,6 +2,12 @@
 
 Reproduction of **CReF: Cross-modal and Recurrent Fusion for Depth-conditioned Humanoid Locomotion** (`docs/2603.29452v1.pdf`) on the **Unitree G1** using local **MJLab** (`../mjlab`, MuJoCo-Warp, `rsl-rl-lib==5.5.2`) and `uv`.
 
+<p align="center">
+  <img src="docs/sim2sim_auto_course.gif" width="640" alt="MuJoCo sim2sim traversal across stairs, gaps, and raised platforms">
+  <br />
+  <em>MuJoCo sim2sim straight-line traversal demo across stairs, gaps, and raised platforms.</em>
+</p>
+
 ## Documentation
 
 - [docs/RL_TASK_SETUP.md](docs/RL_TASK_SETUP.md): Paper-to-code specification (architecture, observations, actions, rewards, foothold placement, terrains, DR, PPO, and sim2sim).
@@ -174,4 +180,6 @@ Validate headlessly without a display or gamepad:
 ./sim2sim-env.sh run python -m pytest -v tests/sim2sim
 ./sim2sim-env.sh run python scripts/check_sim2sim.py /path/to/model_20000.onnx \
   --output logs/sim2sim/headless.json
+./sim2sim-env.sh run python scripts/sim2sim_auto_course.py /path/to/model_20000.pt \
+  --record --video logs/sim2sim/auto_course.mp4
 ```

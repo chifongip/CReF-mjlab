@@ -6,7 +6,7 @@ This document records the **G1-calibrated reward, command, and PPO adaptations**
 
 ## 1. Mandatory Stability Bounds & Exploit Guardrails
 
-Verify all four invariants before editing any reward weight, kernel, or command parameter:
+Verify all five invariants before editing any reward weight, kernel, or command parameter:
 
 1. **Anti-Farming Rate-Monotonicity Bound ($w_{\text{fh}} < |w_{\text{air}}| \cdot T_0$) & Air-Time Gate**:
    - Event-based touchdown terms (`foothold_placement`, `feet_air_time`, `foot_impact_vel`) are `dt`-compensated (`1 / step_dt`) so their weights represent exact per-touchdown impulses under `scale_rewards_by_dt = True`. (`foot_impact_acc` already divides by `step_dt` internally and is not compensated.)
@@ -20,7 +20,7 @@ Verify all four invariants before editing any reward weight, kernel, or command 
 4. **Anti-Circling / Pad-Avoidance & Anti-Stalling Guards**:
    - Because unconditional survival/posture rewards (`~+6.8/s`) can still outweigh risky obstacle traversal if stalling or turning away survives 20 s, obstacle tasks enforce: (a) **heading-gated `lin_vel_tracking`** (`* clamp(cos(heading_err), min=0)`), (b) `ang_vel_tracking = 2.5` (`stiffness = 1.0`, `ang_vel_z ∈ [-1, 1]`), (c) **`heading_deviation` failure termination** (`|Δψ| > 75°`), and (d) **`stalled` failure termination** (`< 0.35 m` net XY displacement over `3.5 s` while `||cmd_xy|| >= 0.3 m/s`).
 5. **Push-Pull Edge Safety & Underfoot Geometry Supervision**:
-   - `foothold_placement` (`+0.25`, `dt`-comp., `s_xz = 0.03 m`) pulls swing feet sharply toward tread/landing centers, while dense `foot_edge_contact` (`fcqr_foothold_penalty`, `-3.0`) penalizes overhanging stair/gap ledges on every stance step (`0.0` on flat ground and level 0–1 stairs).
+   - `foothold_placement` (`+0.25`, `dt`-comp., `s_xz = 0.04 m`) pulls swing feet sharply toward tread/landing centers, while dense `foot_edge_contact` (`fcqr_foothold_penalty`, `-3.0`) penalizes overhanging stair/gap ledges on every stance step (`0.0` on flat ground and level 0–1 stairs).
    - Training-only auxiliary `terrain_recon_head` (`Loss/terrain_recon`, `coef = 0.5`, PIE/START style) predicts the 187-ray `priv_terrain_scan` from the recurrent fusion latent `y_t`, giving dense 3D underfoot supervision to `DepthTokenizer + CrossModalAttention + GRF + GRU` with zero inference/ONNX overhead.
 
 ---
@@ -54,11 +54,12 @@ Verify all four invariants before editing any reward weight, kernel, or command 
 
 ## 3. Custom G1 Reward Formulations (`src/cref_mjlab/mdp/rewards.py`)
 
-$$r_{\text{clearance}} = \mathbb{I}\!\left(\|u^{\text{cmd}}\|_2 \ge u_s\right) \cdot \mathbb{I}\!\left(\sum_{f \in \{L,R\}} c_{\text{filt}}^f = 1\right) \cdot \mathbb{I}\!\left(\max(v_{\text{fwd}}^{\text{swing}}, v_z^{\text{swing}}) \ge 0.2\text{ m/s}\right) \cdot \frac{\operatorname{clamp}\!\left(z^{\text{sole}} - \max_{k \in \mathcal{W}} z_k^{\text{terr}},\; 0,\; h_{\text{target}}\right)}{h_{\text{target}}}$$
+$$r_{\text{clearance}} = \mathbb{I}\!\left(\|u^{\text{cmd}}\|_2 \ge u_s\right) \cdot \mathbb{I}\!\left(\sum_{f \in \{L,R\}} c_{\text{filt}}^f = 1\right) \cdot \mathbb{I}\!\left(\max(v_{\text{fwd}}^{\text{swing}}, v_z^{\text{swing}}) \ge 0.2\text{ m/s}\right) \cdot \sum_{f \in \{L,R\}} \mathbb{I}_{\text{swing}}^f \frac{\operatorname{clamp}\!\left(z^{\text{sole},f} - z_{\text{ref}}^f,\; 0,\; h_{\text{eff}}^f\right)}{h_{\text{eff}}^f} \cdot d_{\text{flat}}^f$$
 
-$$r_{\text{air}} = \frac{1}{\Delta t} \sum_{f \in \{L,R\}} \mathbb{I}_{\text{first}}^f \cdot \mathbb{I}_{\text{moving}} \cdot \Big([0.4 - T_{\text{air}}^f]_+ + 0.5\,[T_{\text{air}}^f - 0.9]_+\Big), \qquad w_{\text{air}} = -0.75$$
+$$r_{\text{air}} = \frac{1}{\Delta t} \sum_{f \in \{L,R\}} \mathbb{I}_{\text{first}}^f \cdot \mathbb{I}_{\text{moving}} \cdot s_{\text{terr}} \Big([T_{\min} - T_{\text{air}}^f]_+ + w_{\text{over}}\,[T_{\text{air}}^f - T_{\max}]_+\Big), \qquad w_{\text{air}} = -0.75$$
 
-- `r_clearance` evaluates sole height (`left/right_foot_center` site) above $\max(\max_{k \in \mathcal{W}} z_k^{\text{terr}}, z^{\text{stance}})$ in `foot_pointcloud` rays `x ∈ [-0.08, +0.35] m` (misses treated as $-\infty$ before flooring at $z^{\text{stance}}$), returning `0.0` during standing, double-support, two-foot flight, stationary hovering, drooping below the takeoff level in a gap pit, or when below the obstacle lip ahead.
+- `r_clearance` sets $z_{\text{ref}}^f = \max(\max_{k \in \mathcal{W}} z_k^{\text{terr}}, z^{\text{stance}})$ in `foot_pointcloud` rays `x ∈ [-0.08, +0.35] m` (misses treated as $-\infty$ before flooring at $z^{\text{stance}}$), uses `h_eff = 0.08 m` (`d_flat = 1`) over rising obstacles (`> stance + 0.02 m`) and `0.04 m` otherwise, and applies linear decay `d_flat = clamp((0.14 - (z_sole - z_ref)) / 0.04, 0, 1)` only on verified flat terrain (`is_flat & ~obstacle_ahead`).
+- `r_air` uses `(T_min, T_max, w_over, s_terr) = (0.40, 0.90, 0.5, 1.0)` on obstacles and `(0.28, 0.42, 1.0, 1.4)` on verified flat terrain (`_is_flat_terrain`).
 
 ---
 
@@ -67,7 +68,7 @@ $$r_{\text{air}} = \frac{1}{\Delta t} \sum_{f \in \{L,R\}} \mathbb{I}_{\text{fir
 - **Verbatim X2 Table I on G1 (`CReF-G1-Flat`, iter 5k)**: Collapsed to `4.3–7.1 steps/s` micro-shuffling (`0.9–4.6 cm` lift, `0.048–0.137 s` air time). Under `dt = 0.02 s`, `feet_air_time = -2.5` gave only `+0.15/s` gradient, overpowered by `joint_vel = -1e-3` (`-0.20/s`), `hip_pos = -7.0`, and `ankle_pos = -10.0`.
 - **Aggressive `20×–50×` sparse scaling (`feet_air_time = -50`, `foothold = +20`)**: Negative result — early penalties overwhelmed positive rewards (`Mean reward = -7.95`, `3×` value loss, episode length stalled at `67.6` steps).
 - **Initial G1 calibration (`2026-12-03_17-36-41_full`, iter 5k)**: Unlocked leg lifting (`12.5–14.9 cm`, `2.8–2.95 Hz`, `1.7–2.1 cm` median foothold error) and obstacle climbing, but exposed uncapped `T_air` flamingo hovering and `entropy_coef = 0.005` stalling `mean_std = 0.408`.
-- **Obstacle-conflict alignment (`2026-12-04_22-31-58_full`, iter 20k) & `2026-12-07_17-09-58_full` (iter 20k)**: Tile-axis commands/spawn + `ang_vel_tracking = 2.5` eliminated pad circling (`error_vel_yaw = 0.60`, `out_of_terrain_bounds = 0.17`), but exposed four remaining issues: (1) uncompensated `dt = 0.02` shrank `foothold_placement` to `+0.057/s` (`0.8%` of total reward), leaving same-step stair climbing unpenalized; (2) `TARGET_BASE_HEIGHT = 0.75 m` (vs. `0.757 m` straight-leg lockout) with sharp L1 `exp(-10|e|)` prevented stance-knee bending on `stairs_down`, causing edge-sliding; (3) `cref_terrain_levels_vel` promoted fallen episodes past `3.0 m` (`stairs_down` spiked to `6.67` by iter 499 before walking stabilized), while `update_env_origins` wrap-around caps a 100%-promoting policy's stationary mean at `6.00`; (4) `threshold_s = 0.5 s` exceeded G1's natural `0.30–0.45 s` stair cadence. All four were resolved via `dt`-compensated impulse rewards (`foothold_placement = 0.25` with `T_air >= 0.25 s`, `feet_air_time = -0.75` on `[0.4, 0.9] s`, `foot_impact_vel = -0.05`), Gaussian `base_height` at `0.70 m` (`sigma = 0.02`), and fall-free `4.2 m` curriculum promotion with `max_level_frac` logging.
+- **Obstacle-conflict alignment (`2026-12-04_22-31-58_full`, iter 20k) & `2026-12-07_17-09-58_full` (iter 20k)**: Tile-axis commands/spawn + `ang_vel_tracking = 2.5` eliminated pad circling (`error_vel_yaw = 0.60`, `out_of_terrain_bounds = 0.17`), but exposed four remaining issues: (1) uncompensated `dt = 0.02` shrank `foothold_placement` to `+0.057/s` (`0.8%` of total reward), leaving same-step stair climbing unpenalized; (2) `TARGET_BASE_HEIGHT = 0.75 m` (vs. `0.757 m` straight-leg lockout) with sharp L1 `exp(-10|e|)` prevented stance-knee bending on `stairs_down`, causing edge-sliding; (3) `cref_terrain_levels_vel` promoted fallen episodes past `3.0 m` (`stairs_down` spiked to `6.67` by iter 499 before walking stabilized), while `update_env_origins` wrap-around caps a 100%-promoting policy's stationary mean at `6.00`; (4) `threshold_s = 0.5 s` exceeded G1's natural `0.30–0.45 s` stair cadence. All four were resolved via `dt`-compensated impulse rewards (`foothold_placement = 0.25` initially with `T_air >= 0.25 s`, `feet_air_time = -0.75` on `[0.4, 0.9] s`, `foot_impact_vel = -0.05`; subsequently tuned to `T_air >= 0.20 s` and `foot_impact_vel = -0.15`), Gaussian `base_height` at `0.70 m` (`sigma = 0.02`), and fall-free `4.2 m` curriculum promotion with `max_level_frac` logging.
 
 ---
 
