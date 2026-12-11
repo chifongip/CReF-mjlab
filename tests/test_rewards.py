@@ -402,6 +402,7 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["flat_swing_height"].weight == pytest.approx(-5.0)
   assert cfg.rewards["flat_swing_height"].params["max_height_m"] == pytest.approx(0.11)
   assert cfg.rewards["flat_gait_symmetry"].weight == pytest.approx(-0.50)
+  assert cfg.rewards["flat_gait_symmetry"].params["hip_deadband_rad"] == pytest.approx(0.05)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.04)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
@@ -877,13 +878,16 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
       self.data = SimpleNamespace(
         root_link_lin_vel_b=torch.tensor([[0.0, 0.0, 0.5]] * 3),
         root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 3),
-        joint_pos=torch.zeros(3, 2),
-        joint_vel=torch.tensor([[2.0, 1.0]] * 3),
+        # [left_knee, right_knee, left_hip_pitch, right_hip_pitch]
+        joint_pos=torch.zeros(3, 4),
+        joint_vel=torch.tensor([[2.0, 1.0, 0.0, 0.0]] * 3),
         site_pos_w=torch.tensor([[[0.0, 0.12, 0.14], [0.0, -0.12, 0.0]]] * 3),
         body_link_lin_vel_w=torch.tensor([[[0.5, 0.0, 0.0], [0.0, 0.0, 0.0]]] * 3),
       )
 
     def find_joints(self, names, preserve_order=True):
+      if tuple(names) == ("left_hip_pitch_joint", "right_hip_pitch_joint"):
+        return [2, 3], list(names)
       return [0, 1], list(names)
 
     def find_bodies(self, names, preserve_order=True):
@@ -952,12 +956,14 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
   assert torch.allclose(clr(mock_env), torch.tensor([1.0, 1.0, 1.0]), atol=1e-5)
 
   # 2. FlatGaitSymmetryPenalty:
-  #    Left swings 0.20 s with peak knee 0.60 rad; right swings 0.30 s with peak knee 1.00 rad.
+  #    Left swings 0.20 s with peak knee 0.60 rad and all-negative hip pitch [-0.60, -0.10];
+  #    right swings 0.30 s with peak knee 1.00 rad and hip pitch [-0.40, -0.30].
   #    Only flat env 0 is penalized; stairs (env 1) and gap (env 2) pay 0.
   sym = FlatGaitSymmetryPenalty(
     SimpleNamespace(
       params={
         "knee_deadband_rad": 0.05,
+        "hip_deadband_rad": 0.05,
         "air_deadband_s": 0.03,
         "air_weight": 2.0,
         "min_air_time_s": 0.15,
@@ -968,22 +974,26 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
   contact.data.force = planted
   assert torch.allclose(sym(mock_env), torch.zeros(3))  # type: ignore[arg-type]
 
-  # Left swing: 10 steps (0.20 s), peak knee = 0.60.
+  # Left swing: 10 steps (0.20 s), peak knee = 0.60, hip swings from -0.10 (max) to -0.60 (min).
   contact.data.force = left_air
-  robot.data.joint_pos = torch.tensor([[0.60, 0.20]] * 3)
-  for _ in range(10):
+  for step in range(10):
+    hip_l = -0.10 if step < 5 else -0.60
+    robot.data.joint_pos = torch.tensor([[0.60, 0.20, hip_l, -0.10]] * 3)
     assert torch.allclose(sym(mock_env), torch.zeros(3))  # type: ignore[arg-type]
   contact.data.force = planted
   assert torch.allclose(sym(mock_env), torch.zeros(3))  # first swing only -> no pair yet
 
-  # Right swing: 15 steps (0.30 s), peak knee = 1.00 -> |dk|=0.40 (>0.05 -> 0.35), |dt|=0.10 (>0.03 -> 0.07).
+  # Right swing: 15 steps (0.30 s), peak knee = 1.00, hip swings from -0.30 (max) to -0.40 (min).
+  # |dk|=0.40 (>0.05 -> 0.35), |dhip_min|=0.20 (>0.05 -> 0.15), |dhip_max|=0.20 (>0.05 -> 0.15),
+  # hip_diff = 0.5*(0.15 + 0.15) = 0.15, |dt|=0.10 (>0.03 -> 0.07).
   contact.data.force = right_air
-  robot.data.joint_pos = torch.tensor([[0.20, 1.00]] * 3)
-  for _ in range(15):
+  for step in range(15):
+    hip_r = -0.30 if step < 7 else -0.40
+    robot.data.joint_pos = torch.tensor([[0.20, 1.00, -0.10, hip_r]] * 3)
     assert torch.allclose(sym(mock_env), torch.zeros(3))  # type: ignore[arg-type]
   contact.data.force = planted
   pen = sym(mock_env)  # type: ignore[arg-type]
-  expected_env0 = (0.35 + 2.0 * 0.07) / 0.02
+  expected_env0 = (0.35 + 0.15 + 2.0 * 0.07) / 0.02
   assert torch.allclose(pen, torch.tensor([expected_env0, 0.0, 0.0]), atol=1e-3)
 
   # 3. Obstacle-exit transition: entering non-flat clears history so first flat step after
@@ -993,7 +1003,7 @@ def test_terrain_adaptive_lin_vel_z_and_flat_gait_symmetry() -> None:
   assert not sym._has_flat_swing[0].any()
   scan.data.hit_pos_w[0, 2:, 2] = 0.0  # env 0 back on flat
   contact.data.force = left_air
-  robot.data.joint_pos = torch.tensor([[0.50, 0.20]] * 3)
+  robot.data.joint_pos = torch.tensor([[0.50, 0.20, -0.40, -0.10]] * 3)
   for _ in range(10):
     sym(mock_env)  # type: ignore[arg-type]
   contact.data.force = planted

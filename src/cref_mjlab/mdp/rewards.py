@@ -1052,8 +1052,9 @@ class SameStepPenalty(ManagerTermBase):
 class FlatGaitSymmetryPenalty(ManagerTermBase):
   """dt-compensated touchdown penalty for left-right swing asymmetry during flat straight walking.
 
-  Tracks each foot's peak knee flexion and swing air time during single-leg swings and,
-  on flat straight-walking touchdowns (``is_flat``, ``vx_cmd >= min_cmd_vx``,
+  Tracks each foot's peak knee flexion, hip-pitch swing extrema (min forward flexion and
+  max backward extension), and swing air time during single-leg swings and, on flat
+  straight-walking touchdowns (``is_flat``, ``vx_cmd >= min_cmd_vx``,
   ``|wz_cmd| < max_cmd_wz``), penalizes excess left-right difference past small natural
   deadbands. Resets swing memory whenever the robot enters an obstacle (``~is_flat``) or
   turns so stairs, gaps, platforms, and obstacle-exit transition steps are 100% exempt.
@@ -1070,6 +1071,7 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
     self.max_cmd_wz: float = float(params.get("max_cmd_wz", 0.2))
     self.min_air_time_s: float = float(params.get("min_air_time_s", 0.15))
     self.knee_deadband_rad: float = float(params.get("knee_deadband_rad", 0.05))
+    self.hip_deadband_rad: float = float(params.get("hip_deadband_rad", 0.05))
     self.air_deadband_s: float = float(params.get("air_deadband_s", 0.03))
     self.air_weight: float = float(params.get("air_weight", 2.0))
     self.force_threshold: float = float(params.get("force_threshold", 5.0))
@@ -1078,12 +1080,21 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
     knee_ids, _ = self.robot.find_joints(
       ("left_knee_joint", "right_knee_joint"), preserve_order=True
     )
+    hip_ids, _ = self.robot.find_joints(
+      ("left_hip_pitch_joint", "right_hip_pitch_joint"), preserve_order=True
+    )
     self.knee_joint_ids = torch.tensor(knee_ids, dtype=torch.long, device=self.device)
+    self.hip_pitch_joint_ids = torch.tensor(hip_ids, dtype=torch.long, device=self.device)
     self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._in_swing = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
     self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._cur_peak_knee = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._cur_hip_min = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._cur_hip_max = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._last_peak_knee = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._last_hip_min = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
+    self._last_hip_max = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._last_air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
     self._has_flat_swing = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
 
@@ -1092,9 +1103,14 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
       env_ids = slice(None)
     self._prev_raw_contact[env_ids] = False
     self._prev_contact[env_ids] = False
+    self._in_swing[env_ids] = False
     self._air_time[env_ids] = 0.0
     self._cur_peak_knee[env_ids] = 0.0
+    self._cur_hip_min[env_ids] = 0.0
+    self._cur_hip_max[env_ids] = 0.0
     self._last_peak_knee[env_ids] = 0.0
+    self._last_hip_min[env_ids] = 0.0
+    self._last_hip_max[env_ids] = 0.0
     self._last_air_time[env_ids] = 0.0
     self._has_flat_swing[env_ids] = False
 
@@ -1110,11 +1126,25 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
     touchdown = ~self._prev_contact & in_contact
     self._air_time = self._air_time + env.step_dt
 
+    swing_mask = ~in_contact
     knee_q = self.robot.data.joint_pos[:, self.knee_joint_ids]  # [B, 2]
+    hip_q = self.robot.data.joint_pos[:, self.hip_pitch_joint_ids]  # [B, 2]
     self._cur_peak_knee = torch.where(
-      ~in_contact,
+      swing_mask,
       torch.maximum(self._cur_peak_knee, knee_q),
       self._cur_peak_knee,
+    )
+    first_swing_step = swing_mask & (~self._in_swing)
+    cont_swing_step = swing_mask & self._in_swing
+    self._cur_hip_min = torch.where(
+      first_swing_step,
+      hip_q,
+      torch.where(cont_swing_step, torch.minimum(self._cur_hip_min, hip_q), self._cur_hip_min),
+    )
+    self._cur_hip_max = torch.where(
+      first_swing_step,
+      hip_q,
+      torch.where(cont_swing_step, torch.maximum(self._cur_hip_max, hip_q), self._cur_hip_max),
     )
 
     cmd = env.command_manager.get_command(self.command_name)
@@ -1135,6 +1165,8 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
       other_foot = 1 - td_foot
       air_val = self._air_time[td_env, td_foot]
       peak_val = self._cur_peak_knee[td_env, td_foot]
+      hip_min_val = self._cur_hip_min[td_env, td_foot]
+      hip_max_val = self._cur_hip_max[td_env, td_foot]
       valid_td = flat_walk[td_env] & (air_val >= (self.min_air_time_s - 1e-6))
 
       # Compare against the other foot's last flat swing if available.
@@ -1143,12 +1175,21 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
         torch.abs(peak_val - self._last_peak_knee[td_env, other_foot]) - self.knee_deadband_rad,
         min=0.0,
       )
+      hip_min_diff = torch.clamp(
+        torch.abs(hip_min_val - self._last_hip_min[td_env, other_foot]) - self.hip_deadband_rad,
+        min=0.0,
+      )
+      hip_max_diff = torch.clamp(
+        torch.abs(hip_max_val - self._last_hip_max[td_env, other_foot]) - self.hip_deadband_rad,
+        min=0.0,
+      )
+      hip_diff = 0.5 * (hip_min_diff + hip_max_diff)
       air_diff = torch.clamp(
         torch.abs(air_val - self._last_air_time[td_env, other_foot]) - self.air_deadband_s,
         min=0.0,
       )
       td_pen = torch.where(
-        both_ready, knee_diff + self.air_weight * air_diff, torch.zeros_like(knee_diff)
+        both_ready, knee_diff + hip_diff + self.air_weight * air_diff, torch.zeros_like(knee_diff)
       )
       penalty.index_add_(0, td_env, td_pen)
 
@@ -1157,6 +1198,8 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
         v_env = td_env[valid_td]
         v_foot = td_foot[valid_td]
         self._last_peak_knee[v_env, v_foot] = peak_val[valid_td]
+        self._last_hip_min[v_env, v_foot] = hip_min_val[valid_td]
+        self._last_hip_max[v_env, v_foot] = hip_max_val[valid_td]
         self._last_air_time[v_env, v_foot] = air_val[valid_td]
         self._has_flat_swing[v_env, v_foot] = True
 
@@ -1164,6 +1207,13 @@ class FlatGaitSymmetryPenalty(ManagerTermBase):
     self._cur_peak_knee = torch.where(
       in_contact, torch.zeros_like(self._cur_peak_knee), self._cur_peak_knee
     )
+    self._cur_hip_min = torch.where(
+      in_contact, torch.zeros_like(self._cur_hip_min), self._cur_hip_min
+    )
+    self._cur_hip_max = torch.where(
+      in_contact, torch.zeros_like(self._cur_hip_max), self._cur_hip_max
+    )
+    self._in_swing.copy_(swing_mask)
     self._prev_contact.copy_(in_contact)
     return penalty / env.step_dt
 
