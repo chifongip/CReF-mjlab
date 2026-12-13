@@ -38,10 +38,11 @@ ANKLE_X_JOINT_NAMES: tuple[str, ...] = (
 
 # Unitree G1 locomotion morphology targets:
 # Straight-leg pelvis-to-ankle height is 0.757 m (nominal standing q0 = 0.749 m);
-# 0.74 m on flat aligns with nominal standing/walking posture, while 0.70 m on obstacles
+# 0.72 m on flat encourages natural ~20-28 deg stance knee flexion instead of locked
+# straight-leg walking (while standing std=0.05 holds q0), and 0.70 m on obstacles
 # (~0.735 m pelvis-to-sole) leaves athletic knee-bend headroom for stairs/gaps/platforms.
 TARGET_BASE_HEIGHT: float = 0.70
-TARGET_FLAT_BASE_HEIGHT: float = 0.74
+TARGET_FLAT_BASE_HEIGHT: float = 0.72
 TARGET_FEET_Y_DISTANCE: float = 0.24
 
 # Geometric center of the 7 foot collision capsules in ankle_roll_link frame
