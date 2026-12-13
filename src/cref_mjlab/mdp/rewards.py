@@ -12,6 +12,7 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor, RayCastSensor
 from mjlab.tasks.velocity.mdp import UniformVelocityCommand
 from mjlab.utils.lab_api.math import quat_apply_inverse, wrap_to_pi
+from mjlab.utils.lab_api.string import resolve_matching_names_values
 
 from cref_mjlab.robots.g1 import (
   ALL_JOINT_NAMES,
@@ -522,11 +523,19 @@ def base_height_exp(
   env: ManagerBasedRlEnv,
   sensor_name: str = "feet_ground_contact",
   target_height: float = TARGET_BASE_HEIGHT,
+  flat_target_height: float | None = None,
+  ray_sensor_name: str | None = "terrain_scan",
+  flat_height_tol: float = 0.04,
   sigma: float = 0.02,
   force_threshold: float = 1.0,
   asset_cfg: SceneEntityCfg = _FEET_BODY_CFG,
 ) -> torch.Tensor:
-  """Base height above supporting feet exp(-(rel_h - target_height)^2 / sigma) (Eq. 5 G1 adapt)."""
+  """Base height above supporting feet exp(-(rel_h - target)^2 / sigma) (Eq. 5 G1 adapt).
+
+  When ``flat_target_height`` is provided and ``ray_sensor_name`` reports verified flat
+  terrain, switches target height from ``target_height`` (obstacle crouch headroom) to
+  ``flat_target_height`` so nominal standing/walking aligns with ``default_joint_pos``.
+  """
   asset: Entity = env.scene[asset_cfg.name]
   body_ids = _resolve_entity_ids(
     asset, asset_cfg, "body", ("left_ankle_roll_link", "right_ankle_roll_link")
@@ -544,7 +553,16 @@ def base_height_exp(
     fallback_z,
   )
   rel_h = asset.data.root_link_pos_w[:, 2] - z_supp
-  return torch.exp(-torch.square(rel_h - target_height) / sigma)
+  eff_target: torch.Tensor | float = target_height
+  if flat_target_height is not None and ray_sensor_name is not None:
+    is_flat = _is_flat_terrain(env, ray_sensor_name, flat_height_tol)
+    if is_flat is not None:
+      eff_target = torch.where(
+        is_flat,
+        torch.full_like(rel_h, flat_target_height),
+        torch.full_like(rel_h, target_height),
+      )
+  return torch.exp(-torch.square(rel_h - eff_target) / sigma)
 
 
 def _is_flat_terrain(
@@ -928,6 +946,82 @@ def hip_yaw_straight_penalty(
   assert cmd is not None
   is_straight = (torch.abs(cmd[:, 2]) < max_cmd_wz).float()
   return is_straight * pen
+
+
+class VariablePosturePenalty(ManagerTermBase):
+  """Bounded three-mode posture deviation cost: 1 - exp(-mean((q - q0)^2 / std^2)).
+
+  Applies per-joint tolerances over the controlled lower-body joints across three regimes:
+  - ``standing`` (``||u_cmd|| < u_s``): tight hold around ``default_joint_pos``.
+  - ``flat`` (moving on verified flat terrain via ``terrain_scan``): holistic flat-gait
+    posture prior covering straight walking, curved walking, and in-place turning.
+  - ``rough`` (moving on obstacles, ``~is_flat``): wide sagittal/roll tolerances with gentle
+    ``hip_yaw`` regularization so obstacle agility is preserved while obstacle cost stays
+    strictly lower than flat cost (no flat-pad lingering exploit).
+  """
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
+    super().__init__(env)
+    params = cfg.params
+    self.asset_cfg: SceneEntityCfg = params.get("asset_cfg", _LOWER_CFG)
+    self.command_name: str = str(params.get("command_name", "twist"))
+    self.u_s: float = float(params.get("u_s", 0.1))
+    self.ray_sensor_name: str | None = params.get("ray_sensor_name", "terrain_scan")
+    self.flat_height_tol: float = float(params.get("flat_height_tol", 0.04))
+
+    self.robot: Entity = env.scene[self.asset_cfg.name]
+    joint_query = self.asset_cfg.joint_names if self.asset_cfg.joint_names else LOWER_BODY_JOINT_NAMES
+    jnt_ids, jnt_names = self.robot.find_joints(joint_query, preserve_order=True)
+    if not jnt_ids:
+      raise ValueError(f"VariablePosturePenalty matched no joints for {joint_query!r}.")
+    self.joint_ids = torch.tensor(jnt_ids, dtype=torch.long, device=self.device)
+    self.joint_names: tuple[str, ...] = tuple(jnt_names)
+
+    self.inv_var_standing = self._resolve_inv_var(params["std_standing"], "std_standing")
+    self.inv_var_flat = self._resolve_inv_var(params["std_flat"], "std_flat")
+    self.inv_var_rough = self._resolve_inv_var(params["std_rough"], "std_rough")
+
+  def _resolve_inv_var(self, std_map: dict[str, float], label: str) -> torch.Tensor:
+    indices, _, values = resolve_matching_names_values(
+      data=std_map,
+      list_of_strings=self.joint_names,
+      preserve_order=False,
+    )
+    if len(indices) != len(self.joint_names):
+      matched = {self.joint_names[i] for i in indices}
+      missing = [n for n in self.joint_names if n not in matched]
+      raise ValueError(f"{label} did not cover all posture joints; missing: {missing}")
+    stds = torch.tensor(values, dtype=torch.float32, device=self.device)
+    if not bool((stds > 0.0).all()):
+      raise ValueError(f"{label} values must be strictly positive, got {values}")
+    return 1.0 / torch.square(stds)
+
+  def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    del kwargs
+    q = self.robot.data.joint_pos[:, self.joint_ids]
+    q0 = self.robot.data.default_joint_pos
+    assert q0 is not None
+    err_sq = torch.square(q - q0[:, self.joint_ids])
+
+    cmd = env.command_manager.get_command(self.command_name)
+    assert cmd is not None
+    is_standing = torch.norm(cmd, dim=-1) < self.u_s
+
+    is_flat = (
+      _is_flat_terrain(env, self.ray_sensor_name, self.flat_height_tol)
+      if self.ray_sensor_name is not None
+      else None
+    )
+    if is_flat is None:
+      is_flat = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+
+    inv_var = torch.where(
+      is_standing.unsqueeze(-1),
+      self.inv_var_standing,
+      torch.where(is_flat.unsqueeze(-1), self.inv_var_flat, self.inv_var_rough),
+    )
+    mean_norm_sq = torch.mean(err_sq * inv_var, dim=-1)
+    return 1.0 - torch.exp(-mean_norm_sq)
 
 
 class SameStepPenalty(ManagerTermBase):

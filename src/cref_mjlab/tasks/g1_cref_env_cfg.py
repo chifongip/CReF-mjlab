@@ -31,12 +31,12 @@ from cref_mjlab.mdp import (
   FeetContactReward,
   FeetSwingClearanceReward,
   FlatExcessSwingHeightPenalty,
-  FlatGaitSymmetryPenalty,
   FootholdPlacementReward,
   FootImpactAccReward,
   FootImpactVelReward,
   G1LowerBodyPdActionCfg,
   SameStepPenalty,
+  VariablePosturePenalty,
   action_smoothness_l2,
   ang_vel_tracking_exp,
   ang_vel_xy_l2,
@@ -48,7 +48,6 @@ from cref_mjlab.mdp import (
   feet_y_distance_exp,
   foot_slip_penalty,
   hip_pos_l2,
-  hip_yaw_straight_penalty,
   joint_vel_l2,
   lin_vel_tracking_exp,
   lin_vel_z_l2,
@@ -71,7 +70,7 @@ from cref_mjlab.mdp.terminations import (
   root_height_below_feet_threshold,
   time_out,
 )
-from cref_mjlab.robots.g1 import G1_MODEL, make_g1_cfg
+from cref_mjlab.robots.g1 import G1_MODEL, TARGET_FLAT_BASE_HEIGHT, make_g1_cfg
 from cref_mjlab.sensors import (
   DepthObservationTerm,
   ElevatedGridPatternCfg,
@@ -330,7 +329,13 @@ def make_g1_cref_env_cfg(
     "base_height": RewardTermCfg(
       func=base_height_exp,
       weight=0.8,
-      params={"sensor_name": "feet_ground_contact", "sigma": 0.02},
+      params={
+        "sensor_name": "feet_ground_contact",
+        "flat_target_height": TARGET_FLAT_BASE_HEIGHT,
+        "ray_sensor_name": "terrain_scan",
+        "flat_height_tol": 0.04,
+        "sigma": 0.02,
+      },
     ),
     "lin_vel_z": RewardTermCfg(
       func=lin_vel_z_l2,
@@ -400,16 +405,40 @@ def make_g1_cref_env_cfg(
     "dof_pos_limits": RewardTermCfg(func=dof_pos_limits, weight=-10.0),
     "dof_vel_limits": RewardTermCfg(func=dof_vel_limits, weight=-0.6),
     "hip_pos": RewardTermCfg(func=hip_pos_l2, weight=-1.5),
-    "hip_yaw_straight": RewardTermCfg(
-      func=hip_yaw_straight_penalty,
-      weight=-10.0,
+    "ankle_pos": RewardTermCfg(func=ankle_pos_l2, weight=-2.0),
+    "pose": RewardTermCfg(
+      func=VariablePosturePenalty,
+      weight=-2.0,
       params={
+        "asset_cfg": SceneEntityCfg(
+          "robot", joint_names=tuple(G1_MODEL["lower_body_joint_names"])
+        ),
         "command_name": "twist",
-        "deadband_rad": 0.12,
-        "max_cmd_wz": 0.2,
+        "u_s": 0.1,
+        "ray_sensor_name": "terrain_scan",
+        "flat_height_tol": 0.04,
+        "std_standing": {r".*": 0.05},
+        "std_flat": {
+          r".*_hip_pitch_joint": 0.50,
+          r".*_hip_roll_joint": 0.15,
+          r".*_hip_yaw_joint": 0.15,
+          r".*_knee_joint": 0.50,
+          r".*_ankle_pitch_joint": 0.25,
+          r".*_ankle_roll_joint": 0.12,
+          r"waist_yaw_joint": 0.15,
+          r"waist_(roll|pitch)_joint": 0.10,
+        },
+        "std_rough": {
+          r".*_hip_pitch_joint": 1.50,
+          r".*_hip_roll_joint": 0.50,
+          r".*_hip_yaw_joint": 0.22,
+          r".*_knee_joint": 1.50,
+          r".*_ankle_pitch_joint": 1.00,
+          r".*_ankle_roll_joint": 0.40,
+          r"waist_.*_joint": 0.30,
+        },
       },
     ),
-    "ankle_pos": RewardTermCfg(func=ankle_pos_l2, weight=-2.0),
     "same_step": RewardTermCfg(
       func=SameStepPenalty,
       weight=-0.50,
@@ -422,25 +451,6 @@ def make_g1_cref_env_cfg(
         "min_cmd_vx": 0.3,
         "max_cmd_wz": 0.3,
         "min_air_time_s": 0.10,
-        "force_threshold": 5.0,
-      },
-    ),
-    "flat_gait_symmetry": RewardTermCfg(
-      func=FlatGaitSymmetryPenalty,
-      weight=-0.50,
-      params={
-        "sensor_name": "feet_ground_contact",
-        "ray_sensor_name": "terrain_scan",
-        "command_name": "twist",
-        "flat_height_tol": 0.04,
-        "min_cmd_vx": 0.3,
-        "max_cmd_wz": 0.2,
-        "min_air_time_s": 0.15,
-        "knee_deadband_rad": 0.05,
-        "hip_deadband_rad": 0.05,
-        "ankle_deadband_rad": 0.05,
-        "air_deadband_s": 0.03,
-        "air_weight": 2.0,
         "force_threshold": 5.0,
       },
     ),

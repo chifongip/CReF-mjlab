@@ -15,6 +15,8 @@ from cref_mjlab.mdp.rewards import (
   FlatExcessSwingHeightPenalty,
   FootImpactAccReward,
   FootImpactVelReward,
+  VariablePosturePenalty,
+  base_height_exp,
   fcqr_foothold_penalty,
   foot_slip_penalty,
   foot_vertical_contact_mask,
@@ -380,15 +382,15 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "dof_pos_limits",
     "dof_vel_limits",
     "hip_pos",
-    "hip_yaw_straight",
     "ankle_pos",
+    "pose",
     "same_step",
-    "flat_gait_symmetry",
     "stumble",
   }
   assert set(cfg.rewards.keys()) == expected_terms
   assert cfg.rewards["ang_vel_tracking"].weight == pytest.approx(2.5)
   assert cfg.rewards["base_height"].params["sigma"] == pytest.approx(0.02)
+  assert cfg.rewards["base_height"].params["flat_target_height"] == pytest.approx(0.74)
   assert cfg.rewards["feet_contact"].params["max_stance_s"] == pytest.approx(1.2)
   assert cfg.rewards["feet_air_time"].weight == pytest.approx(-0.75)
   assert cfg.rewards["feet_air_time"].params["threshold_s"] == pytest.approx(0.4)
@@ -401,8 +403,10 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["feet_swing_clearance"].params["flat_decay_end_m"] == pytest.approx(0.14)
   assert cfg.rewards["flat_swing_height"].weight == pytest.approx(-5.0)
   assert cfg.rewards["flat_swing_height"].params["max_height_m"] == pytest.approx(0.11)
-  assert cfg.rewards["flat_gait_symmetry"].weight == pytest.approx(-0.50)
-  assert cfg.rewards["flat_gait_symmetry"].params["hip_deadband_rad"] == pytest.approx(0.05)
+  assert cfg.rewards["pose"].weight == pytest.approx(-2.0)
+  assert cfg.rewards["pose"].params["std_flat"][r".*_hip_yaw_joint"] == pytest.approx(0.15)
+  assert cfg.rewards["pose"].params["std_flat"][r".*_ankle_pitch_joint"] == pytest.approx(0.25)
+  assert cfg.rewards["pose"].params["std_rough"][r".*_hip_yaw_joint"] == pytest.approx(0.22)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.04)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
@@ -410,7 +414,6 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["foothold_placement"].params["climb_bonus_scale"] == pytest.approx(3.0)
   assert cfg.rewards["foothold_placement"].params["climb_elev_thresh_m"] == pytest.approx(0.035)
   assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-3.0)
-  assert cfg.rewards["hip_yaw_straight"].weight == pytest.approx(-10.0)
   assert cfg.rewards["orientation"].params["sigma"] == pytest.approx(0.05)
   assert cfg.rewards["feet_y_distance"].weight == pytest.approx(0.5)
   assert cfg.rewards["same_step"].weight == pytest.approx(-0.50)
@@ -1169,3 +1172,140 @@ def test_feet_air_time_flat_adaptive_deadband() -> None:
     torch.tensor([1.4 * 0.06 / 0.02, 0.0, 0.0]),
     atol=1e-4,
   )
+
+
+def test_variable_posture_three_modes_and_terrain_adaptive_base_height() -> None:
+  """Verify VariablePosturePenalty (standing/flat/rough) and flat/rough base_height targets."""
+  import math
+  from types import SimpleNamespace
+
+  from mjlab.managers.scene_entity_config import SceneEntityCfg
+
+  joint_names = (
+    "left_hip_pitch_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "right_hip_pitch_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+  )
+
+  # 4 envs:
+  #   env 0: standing on flat
+  #   env 1: moving straight on flat
+  #   env 2: moving on stairs (dz = 0.20 m -> rough)
+  #   env 3: in-place turning on flat (vx=0, wz=0.6 -> flat moving, NOT standing)
+  scan_hits = torch.zeros(4, 4, 3)
+  scan_hits[2, 2:, 2] = 0.20
+  scan_dists = torch.ones(4, 4)
+  scan = SimpleNamespace(data=SimpleNamespace(hit_pos_w=scan_hits, distances=scan_dists))
+
+  q0 = torch.tensor([[-0.1, 0.0, 0.3, -0.1, 0.0, 0.3]] * 4)
+  # Apply identical +0.20 rad hip_yaw deviation on both legs in every env.
+  q_dev = q0.clone()
+  q_dev[:, 1] = 0.20
+  q_dev[:, 4] = -0.20
+
+  class _Robot:
+    def __init__(self) -> None:
+      self.data = SimpleNamespace(
+        joint_pos=q0.clone(),
+        default_joint_pos=q0.clone(),
+        root_link_pos_w=torch.tensor([[0.0, 0.0, 0.74]] * 4),
+        body_link_pos_w=torch.zeros(4, 2, 3),
+      )
+
+    def find_joints(self, names, preserve_order=True):
+      del names, preserve_order
+      return list(range(len(joint_names))), list(joint_names)
+
+    def find_bodies(self, names, preserve_order=True):
+      del names, preserve_order
+      return [0, 1], ("left_ankle_roll_link", "right_ankle_roll_link")
+
+  robot = _Robot()
+  planted = torch.tensor([[[0.0, 0.0, -200.0], [0.0, 0.0, -200.0]]] * 4)
+  contact = SimpleNamespace(data=SimpleNamespace(force=planted))
+  cmd = torch.tensor(
+    [
+      [0.0, 0.0, 0.0],  # env 0: standing
+      [0.6, 0.0, 0.0],  # env 1: flat straight
+      [0.6, 0.0, 0.0],  # env 2: rough stairs
+      [0.0, 0.0, 0.6],  # env 3: flat in-place turn
+    ]
+  )
+  mock_env = SimpleNamespace(
+    num_envs=4,
+    device="cpu",
+    step_dt=0.02,
+    scene={"robot": robot, "terrain_scan": scan, "feet_ground_contact": contact},
+    command_manager=SimpleNamespace(get_command=lambda name: cmd),
+  )
+
+  pose_term = VariablePosturePenalty(
+    SimpleNamespace(
+      params={
+        "asset_cfg": SceneEntityCfg("robot", joint_names=joint_names),
+        "command_name": "twist",
+        "u_s": 0.1,
+        "ray_sensor_name": "terrain_scan",
+        "flat_height_tol": 0.04,
+        "std_standing": {r".*": 0.05},
+        "std_flat": {r".*_hip_pitch_joint": 0.50, r".*_hip_yaw_joint": 0.15, r".*_knee_joint": 0.50},
+        "std_rough": {r".*_hip_pitch_joint": 1.50, r".*_hip_yaw_joint": 0.22, r".*_knee_joint": 1.50},
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+
+  # At default pose q0, bounded cost is strictly 0.0 across all regimes.
+  assert torch.allclose(pose_term(mock_env), torch.zeros(4), atol=1e-6)  # type: ignore[arg-type]
+
+  # Under identical +-0.20 rad hip_yaw deviation:
+  #   standing (std=0.05) > flat straight == flat turn (std=0.15) > rough (std=0.22) > 0.
+  robot.data.joint_pos = q_dev
+  cost = pose_term(mock_env)  # type: ignore[arg-type]
+  exp_stand = 1.0 - math.exp(-(2.0 * (0.20 / 0.05) ** 2) / 6.0)
+  exp_flat = 1.0 - math.exp(-(2.0 * (0.20 / 0.15) ** 2) / 6.0)
+  exp_rough = 1.0 - math.exp(-(2.0 * (0.20 / 0.22) ** 2) / 6.0)
+  assert torch.allclose(cost, torch.tensor([exp_stand, exp_flat, exp_rough, exp_flat]), atol=1e-5)
+  assert cost[0] > cost[1] > cost[2] > 0.0
+  assert (cost < 1.0).all()
+
+  # Validation: missing joint coverage raises ValueError.
+  with pytest.raises(ValueError, match="did not cover all posture joints"):
+    VariablePosturePenalty(
+      SimpleNamespace(
+        params={
+          "asset_cfg": SceneEntityCfg("robot", joint_names=joint_names),
+          "std_standing": {r".*": 0.05},
+          "std_flat": {r".*_hip_yaw_joint": 0.15},
+          "std_rough": {r".*": 1.0},
+        }
+      ),
+      mock_env,  # type: ignore[arg-type]
+    )
+
+  # Terrain-adaptive base_height_exp: flat envs peak at 0.74 m, rough env 2 peaks at 0.70 m.
+  bh_at_74 = base_height_exp(
+    mock_env,  # type: ignore[arg-type]
+    target_height=0.70,
+    flat_target_height=0.74,
+    ray_sensor_name="terrain_scan",
+    sigma=0.02,
+  )
+  assert bh_at_74[0].item() == pytest.approx(1.0, abs=1e-6)
+  assert bh_at_74[1].item() == pytest.approx(1.0, abs=1e-6)
+  assert bh_at_74[2].item() == pytest.approx(math.exp(-(0.04**2) / 0.02), abs=1e-5)
+  assert bh_at_74[3].item() == pytest.approx(1.0, abs=1e-6)
+
+  robot.data.root_link_pos_w[:, 2] = 0.70
+  bh_at_70 = base_height_exp(
+    mock_env,  # type: ignore[arg-type]
+    target_height=0.70,
+    flat_target_height=0.74,
+    ray_sensor_name="terrain_scan",
+    sigma=0.02,
+  )
+  assert bh_at_70[2].item() == pytest.approx(1.0, abs=1e-6)
+  assert bh_at_70[1].item() == pytest.approx(math.exp(-(0.04**2) / 0.02), abs=1e-5)
