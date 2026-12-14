@@ -385,6 +385,7 @@ def test_all_table1_rewards_active_and_finite() -> None:
     "ankle_pos",
     "pose",
     "same_step",
+    "flat_gait_symmetry",
     "stumble",
   }
   assert set(cfg.rewards.keys()) == expected_terms
@@ -425,6 +426,11 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["same_step"].params["min_overtake_m"] == pytest.approx(0.12)
   assert cfg.rewards["same_step"].params["stair_min_overtake_m"] == pytest.approx(0.20)
   assert cfg.rewards["same_step"].params["stair_elev_thresh_m"] == pytest.approx(0.035)
+  assert cfg.rewards["flat_gait_symmetry"].weight == pytest.approx(-0.50)
+  assert cfg.rewards["flat_gait_symmetry"].params["knee_deadband_rad"] == pytest.approx(0.05)
+  assert cfg.rewards["flat_gait_symmetry"].params["hip_deadband_rad"] == pytest.approx(0.05)
+  assert cfg.rewards["flat_gait_symmetry"].params["ankle_deadband_rad"] == pytest.approx(0.05)
+  assert cfg.rewards["flat_gait_symmetry"].params["air_deadband_s"] == pytest.approx(0.03)
   assert cfg.rewards["foot_slip"].params["yaw_weight"] == pytest.approx(0.20)
   assert cfg.rewards["lin_vel_tracking"].params["use_heading_gate"] is True
   assert load_env_cfg("CReF-G1-Flat").rewards["lin_vel_tracking"].params["use_heading_gate"] is False
