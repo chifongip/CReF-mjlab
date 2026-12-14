@@ -404,11 +404,14 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["flat_swing_height"].weight == pytest.approx(-5.0)
   assert cfg.rewards["flat_swing_height"].params["max_height_m"] == pytest.approx(0.11)
   assert cfg.rewards["pose"].weight == pytest.approx(-2.0)
-  assert cfg.rewards["pose"].params["std_flat"][r".*_hip_pitch_joint"] == pytest.approx(0.70)
-  assert cfg.rewards["pose"].params["std_flat"][r".*_knee_joint"] == pytest.approx(0.80)
+  assert cfg.rewards["pose"].params["std_flat"][r".*_hip_pitch_joint"] == pytest.approx(0.50)
+  assert cfg.rewards["pose"].params["std_flat"][r".*_knee_joint"] == pytest.approx(0.50)
   assert cfg.rewards["pose"].params["std_flat"][r".*_hip_yaw_joint"] == pytest.approx(0.15)
-  assert cfg.rewards["pose"].params["std_flat"][r".*_ankle_pitch_joint"] == pytest.approx(0.40)
+  assert cfg.rewards["pose"].params["std_flat"][r".*_ankle_pitch_joint"] == pytest.approx(0.25)
   assert cfg.rewards["pose"].params["std_rough"][r".*_hip_yaw_joint"] == pytest.approx(0.22)
+  assert cfg.rewards["pose"].params["target_pos_standing"]["left_knee_joint"] == pytest.approx(0.30)
+  assert cfg.rewards["pose"].params["target_pos_flat"]["left_knee_joint"] == pytest.approx(0.6851)
+  assert cfg.rewards["pose"].params["target_pos_rough"]["left_knee_joint"] == pytest.approx(0.8529)
   assert cfg.rewards["foothold_placement"].weight == pytest.approx(0.25)
   assert cfg.rewards["foothold_placement"].params["s_xz"] == pytest.approx(0.04)
   assert cfg.rewards["foothold_placement"].params["min_air_time_s"] == pytest.approx(0.20)
@@ -436,9 +439,9 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["foot_slip"].weight == pytest.approx(-1.0)
   assert cfg.rewards["lin_vel_z"].weight == pytest.approx(-0.4)
   assert cfg.rewards["lin_vel_z"].params["flat_scale"] == pytest.approx(2.5)
-  assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.5)
+  assert cfg.rewards["feet_swing_clearance"].weight == pytest.approx(0.2)
   assert cfg.rewards["feet_swing_clearance"].params["target_height_m"] == pytest.approx(0.08)
-  assert cfg.rewards["feet_swing_clearance"].params["flat_target_height_m"] == pytest.approx(0.07)
+  assert cfg.rewards["feet_swing_clearance"].params["flat_target_height_m"] == pytest.approx(0.05)
   assert cfg.rewards["feet_swing_clearance"].params["window_x_max"] == pytest.approx(0.35)
   assert "max_air_time_s" not in cfg.rewards["feet_swing_clearance"].params
   assert cfg.rewards["feet_swing_clearance"].params["min_progress_speed"] == pytest.approx(0.2)
@@ -1273,6 +1276,55 @@ def test_variable_posture_three_modes_and_terrain_adaptive_base_height() -> None
   assert torch.allclose(cost, torch.tensor([exp_stand, exp_flat, exp_rough, exp_flat]), atol=1e-5)
   assert cost[0] > cost[1] > cost[2] > 0.0
   assert (cost < 1.0).all()
+
+  # Per-regime reference poses: standing uses q0 (knee=0.30), moving (flat/rough) uses crouched
+  # walking pose (knee=0.6851) so standing stays upright while flat walking penalizes 0-deg lockout.
+  pose_ref_term = VariablePosturePenalty(
+    SimpleNamespace(
+      params={
+        "asset_cfg": SceneEntityCfg("robot", joint_names=joint_names),
+        "command_name": "twist",
+        "u_s": 0.1,
+        "ray_sensor_name": "terrain_scan",
+        "flat_height_tol": 0.04,
+        "target_pos_standing": {
+          r".*_hip_pitch_joint": -0.10,
+          r".*_hip_yaw_joint": 0.0,
+          r".*_knee_joint": 0.30,
+        },
+        "target_pos_flat": {
+          r".*_hip_pitch_joint": -0.3245,
+          r".*_hip_yaw_joint": 0.0,
+          r".*_knee_joint": 0.6851,
+        },
+        "target_pos_rough": {
+          r".*_hip_pitch_joint": -0.4129,
+          r".*_hip_yaw_joint": 0.0,
+          r".*_knee_joint": 0.8529,
+        },
+        "std_standing": {r".*": 0.05},
+        "std_flat": {r".*_hip_pitch_joint": 0.50, r".*_hip_yaw_joint": 0.15, r".*_knee_joint": 0.50},
+        "std_rough": {r".*_hip_pitch_joint": 1.50, r".*_hip_yaw_joint": 0.22, r".*_knee_joint": 1.50},
+      }
+    ),
+    mock_env,  # type: ignore[arg-type]
+  )
+  # Env 0 (standing) at standing ref, envs 1 & 3 (flat) at flat ref, env 2 (rough) at rough ref -> 0.0.
+  q_matched = torch.tensor(
+    [
+      [-0.10, 0.0, 0.30, -0.10, 0.0, 0.30],
+      [-0.3245, 0.0, 0.6851, -0.3245, 0.0, 0.6851],
+      [-0.4129, 0.0, 0.8529, -0.4129, 0.0, 0.8529],
+      [-0.3245, 0.0, 0.6851, -0.3245, 0.0, 0.6851],
+    ],
+    dtype=torch.float32,
+  )
+  robot.data.joint_pos = q_matched
+  assert torch.allclose(pose_ref_term(mock_env), torch.zeros(4), atol=1e-6)  # type: ignore[arg-type]
+  # Straight-knee lockout (knee=0.0) on flat (env 1) incurs strictly higher cost than rough (env 2).
+  robot.data.joint_pos = torch.zeros((4, 6), dtype=torch.float32)
+  lockout_cost = pose_ref_term(mock_env)  # type: ignore[arg-type]
+  assert lockout_cost[1] > lockout_cost[2] > 0.0
 
   # Validation: missing joint coverage raises ValueError.
   with pytest.raises(ValueError, match="did not cover all posture joints"):

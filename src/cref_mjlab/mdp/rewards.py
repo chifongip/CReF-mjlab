@@ -949,15 +949,18 @@ def hip_yaw_straight_penalty(
 
 
 class VariablePosturePenalty(ManagerTermBase):
-  """Bounded three-mode posture deviation cost: 1 - exp(-mean((q - q0)^2 / std^2)).
+  """Bounded three-mode posture deviation cost: 1 - exp(-mean((q - q_ref)^2 / std^2)).
 
-  Applies per-joint tolerances over the controlled lower-body joints across three regimes:
-  - ``standing`` (``||u_cmd|| < u_s``): tight hold around ``default_joint_pos``.
+  Applies per-joint tolerances (and optional per-regime reference poses) over the
+  controlled lower-body joints across three regimes:
+  - ``standing`` (``||u_cmd|| < u_s``): tight hold around ``target_pos_standing``
+    (defaulting to ``default_joint_pos``).
   - ``flat`` (moving on verified flat terrain via ``terrain_scan``): holistic flat-gait
-    posture prior covering straight walking, curved walking, and in-place turning.
-  - ``rough`` (moving on obstacles, ``~is_flat``): wide sagittal/roll tolerances with gentle
-    ``hip_yaw`` regularization so obstacle agility is preserved while obstacle cost stays
-    strictly lower than flat cost (no flat-pad lingering exploit).
+    posture prior around ``target_pos_flat`` covering straight walking, curved walking,
+    and in-place turning.
+  - ``rough`` (moving on obstacles, ``~is_flat``): wide sagittal/roll tolerances around
+    ``target_pos_rough`` with gentle ``hip_yaw`` regularization so obstacle agility is
+    preserved while obstacle cost stays strictly lower than flat cost (no pad-lingering).
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
@@ -981,6 +984,16 @@ class VariablePosturePenalty(ManagerTermBase):
     self.inv_var_flat = self._resolve_inv_var(params["std_flat"], "std_flat")
     self.inv_var_rough = self._resolve_inv_var(params["std_rough"], "std_rough")
 
+    self.target_pos_standing = self._resolve_target_pos(
+      params.get("target_pos_standing"), "target_pos_standing"
+    )
+    self.target_pos_flat = self._resolve_target_pos(
+      params.get("target_pos_flat"), "target_pos_flat"
+    )
+    self.target_pos_rough = self._resolve_target_pos(
+      params.get("target_pos_rough"), "target_pos_rough"
+    )
+
   def _resolve_inv_var(self, std_map: dict[str, float], label: str) -> torch.Tensor:
     indices, _, values = resolve_matching_names_values(
       data=std_map,
@@ -996,12 +1009,28 @@ class VariablePosturePenalty(ManagerTermBase):
       raise ValueError(f"{label} values must be strictly positive, got {values}")
     return 1.0 / torch.square(stds)
 
+  def _resolve_target_pos(
+    self, pos_map: dict[str, float] | None, label: str
+  ) -> torch.Tensor | None:
+    if pos_map is None:
+      return None
+    indices, _, values = resolve_matching_names_values(
+      data=pos_map,
+      list_of_strings=self.joint_names,
+      preserve_order=False,
+    )
+    if len(indices) != len(self.joint_names):
+      matched = {self.joint_names[i] for i in indices}
+      missing = [n for n in self.joint_names if n not in matched]
+      raise ValueError(f"{label} did not cover all posture joints; missing: {missing}")
+    return torch.tensor(values, dtype=torch.float32, device=self.device)
+
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
     q = self.robot.data.joint_pos[:, self.joint_ids]
     q0 = self.robot.data.default_joint_pos
     assert q0 is not None
-    err_sq = torch.square(q - q0[:, self.joint_ids])
+    q0_sub = q0[:, self.joint_ids]
 
     cmd = env.command_manager.get_command(self.command_name)
     assert cmd is not None
@@ -1014,6 +1043,24 @@ class VariablePosturePenalty(ManagerTermBase):
     )
     if is_flat is None:
       is_flat = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
+
+    ref_standing = (
+      self.target_pos_standing.unsqueeze(0)
+      if self.target_pos_standing is not None
+      else q0_sub
+    )
+    ref_flat = (
+      self.target_pos_flat.unsqueeze(0) if self.target_pos_flat is not None else q0_sub
+    )
+    ref_rough = (
+      self.target_pos_rough.unsqueeze(0) if self.target_pos_rough is not None else q0_sub
+    )
+    q_ref = torch.where(
+      is_standing.unsqueeze(-1),
+      ref_standing,
+      torch.where(is_flat.unsqueeze(-1), ref_flat, ref_rough),
+    )
+    err_sq = torch.square(q - q_ref)
 
     inv_var = torch.where(
       is_standing.unsqueeze(-1),

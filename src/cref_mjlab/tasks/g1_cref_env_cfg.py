@@ -70,7 +70,14 @@ from cref_mjlab.mdp.terminations import (
   root_height_below_feet_threshold,
   time_out,
 )
-from cref_mjlab.robots.g1 import G1_MODEL, TARGET_FLAT_BASE_HEIGHT, make_g1_cfg
+from cref_mjlab.robots.g1 import (
+  FLAT_WALK_POSE_REF,
+  G1_MODEL,
+  ROUGH_WALK_POSE_REF,
+  STANDING_POSE_REF,
+  TARGET_FLAT_BASE_HEIGHT,
+  make_g1_cfg,
+)
 from cref_mjlab.sensors import (
   DepthObservationTerm,
   ElevatedGridPatternCfg,
@@ -289,14 +296,14 @@ def make_g1_cref_env_cfg(
     ),
     "feet_swing_clearance": RewardTermCfg(
       func=FeetSwingClearanceReward,
-      weight=0.5,
+      weight=0.2,
       params={
         "sensor_name": "feet_ground_contact",
         "ray_sensor_name": "foot_pointcloud",
         "command_name": "twist",
         "u_s": 0.1,
         "target_height_m": 0.08,
-        "flat_target_height_m": 0.07,
+        "flat_target_height_m": 0.05,
         "flat_max_height_m": 0.10,
         "flat_decay_end_m": 0.14,
         "flat_ray_sensor_name": "terrain_scan",
@@ -417,13 +424,16 @@ def make_g1_cref_env_cfg(
         "u_s": 0.1,
         "ray_sensor_name": "terrain_scan",
         "flat_height_tol": 0.04,
+        "target_pos_standing": STANDING_POSE_REF,
+        "target_pos_flat": FLAT_WALK_POSE_REF,
+        "target_pos_rough": ROUGH_WALK_POSE_REF,
         "std_standing": {r".*": 0.05},
         "std_flat": {
-          r".*_hip_pitch_joint": 0.70,
+          r".*_hip_pitch_joint": 0.50,
           r".*_hip_roll_joint": 0.15,
           r".*_hip_yaw_joint": 0.15,
-          r".*_knee_joint": 0.80,
-          r".*_ankle_pitch_joint": 0.40,
+          r".*_knee_joint": 0.50,
+          r".*_ankle_pitch_joint": 0.25,
           r".*_ankle_roll_joint": 0.12,
           r"waist_yaw_joint": 0.15,
           r"waist_(roll|pitch)_joint": 0.10,

@@ -38,12 +38,45 @@ ANKLE_X_JOINT_NAMES: tuple[str, ...] = (
 
 # Unitree G1 locomotion morphology targets:
 # Straight-leg pelvis-to-ankle height is 0.757 m (nominal standing q0 = 0.749 m);
-# 0.72 m on flat encourages natural ~20-28 deg stance knee flexion instead of locked
+# 0.72 m on flat encourages natural stance knee flexion instead of locked
 # straight-leg walking (while standing std=0.05 holds q0), and 0.70 m on obstacles
 # (~0.735 m pelvis-to-sole) leaves athletic knee-bend headroom for stairs/gaps/platforms.
 TARGET_BASE_HEIGHT: float = 0.70
 TARGET_FLAT_BASE_HEIGHT: float = 0.72
 TARGET_FEET_Y_DISTANCE: float = 0.24
+
+# Lower-body reference poses for VariablePosturePenalty (declared together for clarity):
+# - STANDING_POSE_REF: nominal upright standing pose from g1_model.json (pelvis-to-ankle
+#   0.7492 m: hip_pitch=-0.10, knee=+0.30, ankle_pitch=-0.20).
+# - FLAT_WALK_POSE_REF: exact CoM-balanced sagittal IK pose on build_g1_spec() matching
+#   TARGET_FLAT_BASE_HEIGHT = 0.7200 m with level soles (hip_pitch + knee + ankle_pitch = 0)
+#   and whole-body CoM centered over foot_center.
+# - ROUGH_WALK_POSE_REF: exact CoM-balanced sagittal IK pose matching
+#   TARGET_BASE_HEIGHT = 0.7000 m for obstacle terrain.
+_STANDING_FULL_POS: dict[str, float] = dict(
+  zip(ALL_JOINT_NAMES, G1_MODEL["standing_joint_position_rad"], strict=True)
+)
+STANDING_POSE_REF: dict[str, float] = {
+  name: round(float(_STANDING_FULL_POS[name]), 4) for name in LOWER_BODY_JOINT_NAMES
+}
+FLAT_WALK_POSE_REF: dict[str, float] = {
+  **{name: 0.0 for name in LOWER_BODY_JOINT_NAMES},
+  "left_hip_pitch_joint": -0.3245,
+  "left_knee_joint": 0.6851,
+  "left_ankle_pitch_joint": -0.3606,
+  "right_hip_pitch_joint": -0.3245,
+  "right_knee_joint": 0.6851,
+  "right_ankle_pitch_joint": -0.3606,
+}
+ROUGH_WALK_POSE_REF: dict[str, float] = {
+  **{name: 0.0 for name in LOWER_BODY_JOINT_NAMES},
+  "left_hip_pitch_joint": -0.4129,
+  "left_knee_joint": 0.8529,
+  "left_ankle_pitch_joint": -0.4400,
+  "right_hip_pitch_joint": -0.4129,
+  "right_knee_joint": 0.8529,
+  "right_ankle_pitch_joint": -0.4400,
+}
 
 # Geometric center of the 7 foot collision capsules in ankle_roll_link frame
 # (matching left_foot/right_foot site in unitree_g1/xmls/g1.xml; capsules at z = -0.025
