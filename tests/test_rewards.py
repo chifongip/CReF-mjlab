@@ -419,6 +419,8 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["foothold_placement"].params["forward_margin_max"] == pytest.approx(0.15)
   assert cfg.rewards["foothold_placement"].params["climb_bonus_scale"] == pytest.approx(3.0)
   assert cfg.rewards["foothold_placement"].params["climb_elev_thresh_m"] == pytest.approx(0.035)
+  assert cfg.rewards["foothold_placement"].params["confirm_force_n"] == pytest.approx(100.0)
+  assert cfg.rewards["foothold_placement"].params["vertical_force_ratio"] == pytest.approx(1.5)
   assert cfg.rewards["foot_edge_contact"].weight == pytest.approx(-3.0)
   assert cfg.rewards["orientation"].params["sigma"] == pytest.approx(0.05)
   assert cfg.rewards["feet_y_distance"].weight == pytest.approx(0.5)
@@ -426,6 +428,10 @@ def test_all_table1_rewards_active_and_finite() -> None:
   assert cfg.rewards["same_step"].params["min_overtake_m"] == pytest.approx(0.12)
   assert cfg.rewards["same_step"].params["stair_min_overtake_m"] == pytest.approx(0.20)
   assert cfg.rewards["same_step"].params["stair_elev_thresh_m"] == pytest.approx(0.035)
+  assert cfg.rewards["same_step"].params["confirm_force_n"] == pytest.approx(100.0)
+  assert cfg.rewards["same_step"].params["vertical_force_ratio"] == pytest.approx(1.5)
+  assert cfg.terminations["climb_same_step"].params["confirm_force_n"] == pytest.approx(100.0)
+  assert cfg.terminations["climb_same_step"].params["vertical_force_ratio"] == pytest.approx(1.5)
   assert cfg.rewards["flat_gait_symmetry"].weight == pytest.approx(-0.50)
   assert cfg.rewards["flat_gait_symmetry"].params["knee_deadband_rad"] == pytest.approx(0.05)
   assert cfg.rewards["flat_gait_symmetry"].params["hip_deadband_rad"] == pytest.approx(0.05)
@@ -1369,3 +1375,318 @@ def test_variable_posture_three_modes_and_terrain_adaptive_base_height() -> None
   )
   assert bh_at_70[2].item() == pytest.approx(1.0, abs=1e-6)
   assert bh_at_70[1].item() == pytest.approx(math.exp(-(0.04**2) / 0.02), abs=1e-5)
+
+
+def test_settled_stance_foothold_tracker_defeats_riser_brush_kick_pitch_and_slip() -> None:
+  """Verify 5-layer settled-stance confirmation defeats riser brush, hard kick, pitch, and slip."""
+  import math
+  from types import SimpleNamespace
+
+  from cref_mjlab.mdp.foothold import FootholdPlacementReward
+  from cref_mjlab.mdp.rewards import SameStepPenalty
+  from cref_mjlab.mdp.terminations import ClimbSameStepTermination
+
+  xs = torch.arange(15, dtype=torch.float32) * 0.04
+  ys = (torch.arange(5, dtype=torch.float32) - 2.0) * 0.04
+  gx, gy = torch.meshgrid(xs, ys, indexing="xy")
+  offsets = torch.stack([gx.flatten(), gy.flatten(), torch.zeros(gx.numel())], dim=-1)
+
+  def _make_suite(num_envs: int = 1):
+    robot = SimpleNamespace(
+      find_sites=lambda names, preserve_order=True: ([0, 1], list(names)),
+      find_bodies=lambda names, preserve_order=True: ([0, 1], list(names)),
+      data=SimpleNamespace(
+        root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * num_envs),
+        site_pos_w=torch.zeros(num_envs, 2, 3),
+        body_link_pos_w=torch.zeros(num_envs, 2, 3),
+        body_link_quat_w=torch.tensor(
+          [[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]] * num_envs
+        ),
+        body_link_lin_vel_w=torch.zeros(num_envs, 2, 3),
+        body_link_ang_vel_w=torch.zeros(num_envs, 2, 3),
+      ),
+    )
+    contact = SimpleNamespace(data=SimpleNamespace(force=torch.zeros(num_envs, 2, 3)))
+    mock_ray = SimpleNamespace(
+      _local_offsets=offsets,
+      num_rays_per_frame=gx.numel(),
+      data=SimpleNamespace(
+        hit_pos_w=offsets.unsqueeze(0).repeat(num_envs, 2, 1),
+        distances=torch.ones(num_envs, 2 * gx.numel()),
+        frame_pos_w=torch.zeros(num_envs, 2, 3),
+        frame_quat_w=torch.tensor(
+          [[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]] * num_envs
+        ),
+      ),
+    )
+    cmd = torch.tensor([[0.6, 0.0, 0.0]] * num_envs)
+    env = SimpleNamespace(
+      num_envs=num_envs,
+      device="cpu",
+      step_dt=0.02,
+      scene={
+        "robot": robot,
+        "feet_ground_contact": contact,
+        "foot_pointcloud": mock_ray,
+      },
+      command_manager=SimpleNamespace(get_command=lambda name: cmd),
+    )
+    ss = SameStepPenalty(
+      SimpleNamespace(
+        params={
+          "min_overtake_m": 0.12,
+          "stair_min_overtake_m": 0.20,
+          "stair_elev_thresh_m": 0.035,
+          "min_cmd_vx": 0.3,
+          "min_air_time_s": 0.10,
+          "confirm_force_n": 100.0,
+          "vertical_force_ratio": 1.5,
+        }
+      ),
+      env,  # type: ignore[arg-type]
+    )
+    term = ClimbSameStepTermination(
+      SimpleNamespace(
+        params={
+          "max_count": 3,
+          "stair_min_overtake_m": 0.20,
+          "stair_elev_thresh_m": 0.035,
+          "min_cmd_vx": 0.3,
+          "min_air_time_s": 0.10,
+          "confirm_force_n": 100.0,
+          "vertical_force_ratio": 1.5,
+        }
+      ),
+      env,  # type: ignore[arg-type]
+    )
+    fh = FootholdPlacementReward(
+      SimpleNamespace(
+        params={
+          "climb_bonus_scale": 3.0,
+          "climb_elev_thresh_m": 0.035,
+          "s_xz": 0.04,
+          "min_air_time_s": 0.20,
+          "confirm_force_n": 100.0,
+          "vertical_force_ratio": 1.5,
+        }
+      ),
+      env,  # type: ignore[arg-type]
+    )
+    return env, robot, contact, ss, term, fh
+
+  # --- Scenario 1 & 2: Light riser brush (-60 N) AND hard diagonal riser kick
+  #     (Fx=-250 N, Fz=-250 N -> |-Fz|=250>=100 while stumble==0) at z_k+4.5 cm
+  #     with 0.14 m stagger (<0.20 m stair threshold, >=0.12 m flat threshold).
+  env, robot, contact, ss, term, fh = _make_suite(2)
+  # Spawn: L on step k-1 (z=0.00), R on step k (z=0.20, x=0.30).
+  robot.data.site_pos_w = torch.tensor(
+    [
+      [[0.00, 0.12, 0.00], [0.30, -0.12, 0.20]],
+      [[0.00, 0.12, 0.00], [0.30, -0.12, 0.20]],
+    ]
+  )
+  planted = torch.tensor([[[0.0, 0.0, -250.0], [0.0, 0.0, -250.0]]] * 2)
+  left_air = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -320.0]]] * 2)
+  contact.data.force = planted
+  ss(env)  # type: ignore[arg-type]
+  term(env)  # type: ignore[arg-type]
+  fh(env)  # type: ignore[arg-type]
+
+  # Left swings for 11 steps (0.22 s >= 0.20 s).
+  contact.data.force = left_air
+  for _ in range(11):
+    assert torch.allclose(ss(env), torch.zeros(2))  # type: ignore[arg-type]
+    assert not term(env).any()  # type: ignore[arg-type]
+    assert torch.allclose(fh(env), torch.zeros(2))  # type: ignore[arg-type]
+
+  # Seed an exact candidate at tread k landing (0.44, 0.12, 0.20) to verify no 3x bonus leaks.
+  tread_k_pos = torch.tensor([[0.44, 0.12, 0.20], [0.44, 0.12, 0.20]])
+  fh._cand_valid[:, 0, :] = False
+  fh._cand_valid[:, 0, 0] = True
+  fh._cand_pos_w[:, 0, 0] = tread_k_pos
+
+  # For 5 frames (0.10 s), env 0 scrapes riser k+1 (-60 N) and env 1 kicks riser k+1 hard
+  # (Fx=-250 N, Fz=-250 N, mu=1.0) while left_foot_center is at z = 0.245 m (+4.5 cm > 3.5 cm).
+  robot.data.site_pos_w = torch.tensor(
+    [
+      [[0.44, 0.12, 0.245], [0.30, -0.12, 0.20]],
+      [[0.44, 0.12, 0.245], [0.30, -0.12, 0.20]],
+    ]
+  )
+  riser_forces = torch.tensor(
+    [
+      [[40.0, 0.0, -60.0], [0.0, 0.0, -320.0]],
+      [[-250.0, 0.0, -250.0], [0.0, 0.0, -320.0]],
+    ]
+  )
+  contact.data.force = riser_forces
+  # Confirm neither riser force triggers stumble_penalty (||F_xy|| <= 5 * |F_z|).
+  assert torch.allclose(stumble_penalty(env), torch.zeros(2))  # type: ignore[arg-type]
+  for _ in range(5):
+    assert torch.allclose(ss(env), torch.zeros(2))  # type: ignore[arg-type]
+    assert not term(env).any()  # type: ignore[arg-type]
+    assert torch.allclose(fh(env), torch.zeros(2))  # type: ignore[arg-type]
+  assert torch.equal(term._same_step_count, torch.zeros(2, dtype=torch.long))
+
+  # Left foot slides down onto tread k (z=0.20, overtake=0.14 m < 0.20 m) and settles (-300 N).
+  robot.data.site_pos_w[:, 0, 2] = 0.20
+  contact.data.force = torch.tensor([[[0.0, 0.0, -300.0], [0.0, 0.0, -250.0]]] * 2)
+  pen = ss(env)  # type: ignore[arg-type]
+  term(env)  # type: ignore[arg-type]
+  rew_fh = fh(env)  # type: ignore[arg-type]
+  assert torch.allclose(pen, torch.tensor([(0.06 / 0.20) / 0.02] * 2), atol=1e-4)
+  assert torch.equal(term._same_step_count, torch.tensor([1, 1]))
+  # Same-step gets 1.0x (NOT leaked 3.0x).
+  assert torch.allclose(rew_fh, torch.tensor([1.0 / 0.02, 1.0 / 0.02]), atol=1e-2)
+
+  # --- Scenario 3: Upward-swing kick (Fz = +220 N) + 3-step (0.06 s < 0.10 s) bounce
+  #     AND paused air_time anti-farming check (0.18 s swing + 4 brush frames stays 0.18 s < 0.20 s).
+  env3, robot3, contact3, ss3, term3, fh3 = _make_suite(1)
+  robot3.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.0], [0.30, -0.12, 0.20]]])
+  contact3.data.force = torch.tensor([[[0.0, 0.0, -250.0], [0.0, 0.0, -250.0]]])
+  ss3(env3)  # type: ignore[arg-type]
+  term3(env3)  # type: ignore[arg-type]
+  fh3(env3)  # type: ignore[arg-type]
+
+  # 6 air steps (0.12 s >= 0.10 s, < 0.20 s) -> 2 frames upward kick (+220 N) -> 3 air steps (0.06 s).
+  # Total airborne = 9 * 0.02 = 0.18 s (>= 0.10 s for same_step, < 0.20 s for foothold_placement!).
+  contact3.data.force = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -320.0]]])
+  for _ in range(6):
+    ss3(env3)  # type: ignore[arg-type]
+    term3(env3)  # type: ignore[arg-type]
+    fh3(env3)  # type: ignore[arg-type]
+  robot3.data.site_pos_w[:, 0] = torch.tensor([[0.40, 0.12, 0.25]])
+  contact3.data.force = torch.tensor([[[0.0, 0.0, 220.0], [0.0, 0.0, -320.0]]])
+  for _ in range(2):
+    assert ss3(env3).item() == pytest.approx(0.0)  # type: ignore[arg-type]
+    assert not term3(env3).any()  # type: ignore[arg-type]
+    assert fh3(env3).item() == pytest.approx(0.0)  # type: ignore[arg-type]
+  # 3-step (<0.10 s) bounce before settling on tread k (0.40, 0.12, 0.20).
+  contact3.data.force = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -320.0]]])
+  for _ in range(3):
+    ss3(env3)  # type: ignore[arg-type]
+    term3(env3)  # type: ignore[arg-type]
+    fh3(env3)  # type: ignore[arg-type]
+  fh3._cand_valid[:, 0, :] = False
+  fh3._cand_valid[:, 0, 0] = True
+  fh3._cand_pos_w[:, 0, 0] = torch.tensor([[0.40, 0.12, 0.20]])
+  robot3.data.site_pos_w[:, 0] = torch.tensor([[0.40, 0.12, 0.20]])
+  contact3.data.force = torch.tensor([[[0.0, 0.0, -300.0], [0.0, 0.0, -250.0]]])
+  # Caught despite 0.06 s bounce, while paused air_time (0.18 s < 0.20 s) blocks foothold farming!
+  assert ss3(env3).item() == pytest.approx((0.10 / 0.20) / 0.02, rel=1e-3)  # type: ignore[arg-type]
+  term3(env3)  # type: ignore[arg-type]
+  assert term3._same_step_count.item() == 1
+  assert fh3(env3).item() == pytest.approx(0.0)  # type: ignore[arg-type]
+
+  # --- Scenario 4 & 5: 28-deg toe-down pitched landing on a 7 cm low riser EVEN WITH
+  #     0.80 m/s foot-scuffing / heel-slap velocity (proving z_sole recovers exact 0.07 m
+  #     immediately so scuffing cannot evade confirmation, while restoring the next
+  #     alternating climb's 3.0x foothold bonus!).
+  env4, robot4, contact4, ss4, term4, fh4 = _make_suite(1)
+  riser_low = 0.07
+  pitch_rad = math.radians(28.0)
+  q_pitch = torch.tensor([math.cos(0.5 * pitch_rad), 0.0, math.sin(0.5 * pitch_rad), 0.0])
+  dz_pitch = 0.092 * math.sin(pitch_rad)  # +0.04319 m (> 0.035 m!)
+
+  # Spawn: L on z=0.00, R on step 1 (z=0.07, x=0.30).
+  robot4.data.site_pos_w = torch.tensor([[[0.0, 0.12, 0.0], [0.30, -0.12, riser_low]]])
+  contact4.data.force = torch.tensor([[[0.0, 0.0, -250.0], [0.0, 0.0, -250.0]]])
+  ss4(env4)  # type: ignore[arg-type]
+  term4(env4)  # type: ignore[arg-type]
+  fh4(env4)  # type: ignore[arg-type]
+
+  contact4.data.force = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -320.0]]])
+  for _ in range(11):
+    ss4(env4)  # type: ignore[arg-type]
+    term4(env4)  # type: ignore[arg-type]
+    fh4(env4)  # type: ignore[arg-type]
+
+  # L lands pitched 28 deg toe-down on step 1 (site.z = 0.07 + 0.0432 = 0.1132 m) while
+  # scuffing/slapping at 0.80 m/s with -Fz = 260 N: z_sole recovers exact 0.07 m immediately!
+  robot4.data.site_pos_w[:, 0] = torch.tensor([[0.42, 0.12, riser_low + dz_pitch]])
+  robot4.data.body_link_quat_w[:, 0] = q_pitch
+  robot4.data.body_link_lin_vel_w[:, 0] = torch.tensor([[0.50, 0.0, -0.62]])
+  fh4._cand_valid[:, 0, :] = False
+  fh4._cand_valid[:, 0, 0] = True
+  fh4._cand_pos_w[:, 0, 0] = robot4.data.site_pos_w[:, 0]
+  contact4.data.force = torch.tensor([[[0.0, 0.0, -260.0], [0.0, 0.0, -240.0]]])
+  assert ss4(env4).item() == pytest.approx((0.08 / 0.20) / 0.02, rel=1e-3)  # type: ignore[arg-type]
+  term4(env4)  # type: ignore[arg-type]
+  assert term4._same_step_count.item() == 1
+  assert fh4(env4).item() == pytest.approx(1.0 / 0.02, rel=1e-3)  # type: ignore[arg-type]
+
+  # Now R steps to step 2 (z=0.14) while L stays on step 1 (z=0.07), then L performs a TRUE
+  # alternating climb from step 1 (0.07) -> step 3 (0.21) when R is on step 2 (0.14, even on tiptoe!).
+  contact4.data.force = torch.tensor([[[-320.0 * 0.0, 0.0, -320.0], [0.0, 0.0, 0.0]]])
+  for _ in range(11):
+    fh4(env4)  # type: ignore[arg-type]
+  robot4.data.site_pos_w[:, 1] = torch.tensor([[0.60, -0.12, 2.0 * riser_low + dz_pitch]])
+  robot4.data.body_link_quat_w[:, 1] = q_pitch
+  fh4._cand_valid[:, 1, :] = False
+  fh4._cand_valid[:, 1, 0] = True
+  fh4._cand_pos_w[:, 1, 0] = robot4.data.site_pos_w[:, 1]
+  contact4.data.force = torch.tensor([[[0.0, 0.0, -240.0], [0.0, 0.0, -260.0]]])
+  fh4(env4)  # type: ignore[arg-type]  # R confirms on step 2 (z_sole = 0.14 m, NOT 0.1832 m!)
+
+  # L swings from step 1 (0.07) -> step 3 (0.21): with pitch-corrupted 0.1832 m on R,
+  # 0.21 - 0.1832 = 0.0268 < 0.035 would have ROBBED the 3.0x bonus; z_sole preserves 0.21 - 0.14 = 0.07 > 0.035!
+  contact4.data.force = torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, -320.0]]])
+  for _ in range(11):
+    fh4(env4)  # type: ignore[arg-type]
+  robot4.data.body_link_quat_w[:, 0] = torch.tensor([1.0, 0.0, 0.0, 0.0])
+  robot4.data.site_pos_w[:, 0] = torch.tensor([[0.90, 0.12, 3.0 * riser_low]])
+  fh4._cand_valid[:, 0, :] = False
+  fh4._cand_valid[:, 0, 0] = True
+  fh4._cand_pos_w[:, 0, 0] = robot4.data.site_pos_w[:, 0]
+  contact4.data.force = torch.tensor([[[0.0, 0.0, -260.0], [0.0, 0.0, -240.0]]])
+  assert fh4(env4).item() == pytest.approx(3.0 / 0.02, rel=1e-3)  # type: ignore[arg-type]
+
+  # --- Scenario 6: Nosing perch-and-slip (settles on step k+1 nosing z=0.40 m, then slips down
+  #     onto step k z=0.20 m both continuously and via a <0.10 s drop without double-counting).
+  env6, robot6, contact6, ss6, term6, fh6 = _make_suite(2)
+  robot6.data.site_pos_w = torch.tensor(
+    [
+      [[0.0, 0.12, 0.00], [0.30, -0.12, 0.20]],
+      [[0.0, 0.12, 0.00], [0.30, -0.12, 0.20]],
+    ]
+  )
+  contact6.data.force = planted
+  ss6(env6)  # type: ignore[arg-type]
+  term6(env6)  # type: ignore[arg-type]
+  fh6(env6)  # type: ignore[arg-type]
+
+  contact6.data.force = left_air
+  for _ in range(11):
+    ss6(env6)  # type: ignore[arg-type]
+    term6(env6)  # type: ignore[arg-type]
+    fh6(env6)  # type: ignore[arg-type]
+
+  # Both envs briefly settle on step k+1 nosing (x=0.48, z=0.40 -> looks like alternating step!).
+  nosing_pos = torch.tensor([[0.48, 0.12, 0.40], [0.48, 0.12, 0.40]])
+  robot6.data.site_pos_w[:, 0] = nosing_pos
+  fh6._cand_valid[:, 0, :] = False
+  fh6._cand_valid[:, 0, 0] = True
+  fh6._cand_pos_w[:, 0, 0] = nosing_pos
+  contact6.data.force = planted
+  assert torch.allclose(ss6(env6), torch.zeros(2))  # type: ignore[arg-type]
+  term6(env6)  # type: ignore[arg-type]
+  assert torch.equal(term6._same_step_count, torch.zeros(2, dtype=torch.long))
+  _ = fh6(env6)  # type: ignore[arg-type]
+
+  # Env 0 slides continuously (>5 N); env 1 drops airborne for 3 steps (0.06 s < 0.10 s)
+  # before both settle on tread k (x=0.38, z=0.20 -> overtake = 0.08 m < 0.20 m!).
+  contact6.data.force = torch.stack([planted[0], left_air[1]], dim=0)
+  for _ in range(3):
+    ss6(env6)  # type: ignore[arg-type]
+    term6(env6)  # type: ignore[arg-type]
+    fh6(env6)  # type: ignore[arg-type]
+  robot6.data.site_pos_w[:, 0] = torch.tensor([[0.38, 0.12, 0.20], [0.38, 0.12, 0.20]])
+  contact6.data.force = planted
+  pen_slip = ss6(env6)  # type: ignore[arg-type]
+  term6(env6)  # type: ignore[arg-type]
+  rew_slip = fh6(env6)  # type: ignore[arg-type]
+  assert torch.allclose(pen_slip, torch.tensor([(0.12 / 0.20) / 0.02] * 2), atol=1e-4)
+  assert torch.equal(term6._same_step_count, torch.tensor([1, 1]))
+  # Slip-down re-confirmation never awards extra FootholdPlacementReward!
+  assert torch.allclose(rew_slip, torch.zeros(2), atol=1e-6)
+  assert torch.allclose(term6._tracker._last_pos[:, 0, 2], torch.tensor([0.20, 0.20]))

@@ -11,7 +11,7 @@ from mjlab.entity import Entity
 from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.sensor import ContactSensor, RayCastSensor
 
-from cref_mjlab.mdp.rewards import foot_vertical_contact_mask
+from cref_mjlab.mdp.stance_foothold import StanceFootholdTracker
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -227,6 +227,8 @@ class FootholdPlacementReward(ManagerTermBase):
     self.contact_force_threshold: float = float(
       params.get("contact_force_threshold", 5.0)
     )
+    self.confirm_force_n: float = float(params.get("confirm_force_n", 100.0))
+    self.vertical_force_ratio: float = float(params.get("vertical_force_ratio", 1.5))
     self.window_x_steps: int = int(params.get("window_x_steps", 7))
     self.window_y_steps: int = int(params.get("window_y_steps", 3))
     self.min_points_per_window: int = int(
@@ -236,12 +238,18 @@ class FootholdPlacementReward(ManagerTermBase):
     self.vis_history_len: int = max(0, int(params.get("vis_history_len", 10)))
 
     self.robot: Entity = env.scene["robot"]
-    site_ids, site_names = self.robot.find_sites(
-      ("left_foot_center", "right_foot_center"), preserve_order=True
+    self._tracker = StanceFootholdTracker(
+      self.robot,
+      self.num_envs,
+      self.device,
+      force_threshold=self.contact_force_threshold,
+      confirm_force_n=self.confirm_force_n,
+      vertical_force_ratio=self.vertical_force_ratio,
+      slip_reconfirm_thresh_m=self.climb_elev_thresh_m,
+      min_new_swing_air_time_s=min(0.10, self.min_air_time_s),
     )
-    if len(site_ids) != 2:
-      raise ValueError(f"Expected 2 foot center sites, got {site_names}")
-    self.foot_site_ids = torch.tensor(site_ids, dtype=torch.long, device=self.device)
+    self.foot_site_ids = self._tracker.foot_site_ids
+    self._prev_contact = self._tracker._prev_contact
 
     ray_sensor: RayCastSensor = env.scene[self.ray_sensor_name]
     self.nx, self.ny = self._infer_grid_shape(ray_sensor)
@@ -254,15 +262,6 @@ class FootholdPlacementReward(ManagerTermBase):
       )
     self.num_windows = wx * wy
 
-    self._prev_raw_contact = torch.zeros(
-      self.num_envs, 2, dtype=torch.bool, device=self.device
-    )
-    self._prev_contact = torch.zeros(
-      self.num_envs, 2, dtype=torch.bool, device=self.device
-    )
-    self._air_time = torch.zeros(
-      self.num_envs, 2, dtype=torch.float32, device=self.device
-    )
     self._last_td_foot = torch.full(
       (self.num_envs,), -1, dtype=torch.long, device=self.device
     )
@@ -276,12 +275,6 @@ class FootholdPlacementReward(ManagerTermBase):
       self.num_envs, 2, 2, dtype=torch.float32, device=self.device
     )
     self._liftoff_fwd_xy[..., 0] = 1.0
-    self._last_td_z = torch.zeros(
-      self.num_envs, 2, dtype=torch.float32, device=self.device
-    )
-    self._has_last_td = torch.zeros(
-      self.num_envs, 2, dtype=torch.bool, device=self.device
-    )
     self.last_touchdown_dist = torch.zeros(
       self.num_envs, 2, dtype=torch.float32, device=self.device
     )
@@ -386,7 +379,7 @@ class FootholdPlacementReward(ManagerTermBase):
         if not bool(torch.any(cand_valid).item()):
           continue
         cands = self._cand_pos_w[env_idx, foot_idx][cand_valid].detach().cpu().numpy()
-        swinging = not bool(self._prev_contact[env_idx, foot_idx].item())
+        swinging = not bool(self._tracker._prev_contact[env_idx, foot_idx].item())
         color = all_cand_swing_color if swinging else all_cand_stance_color
         radius = 0.009 if swinging else 0.006
         for pt in cands:
@@ -423,16 +416,12 @@ class FootholdPlacementReward(ManagerTermBase):
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
-    self._prev_raw_contact[env_ids] = False
-    self._prev_contact[env_ids] = False
-    self._air_time[env_ids] = 0.0
+    self._tracker.reset(env_ids)
     self._last_td_foot[env_ids] = -1
     self._cand_pos_w[env_ids] = 0.0
     self._cand_valid[env_ids] = False
     self._liftoff_fwd_xy[env_ids, :, 0] = 1.0
     self._liftoff_fwd_xy[env_ids, :, 1] = 0.0
-    self._last_td_z[env_ids] = 0.0
-    self._has_last_td[env_ids] = False
     self.last_touchdown_dist[env_ids] = 0.0
     self._vis_hist_cand_pos[env_ids] = 0.0
     self._vis_hist_actual_pos[env_ids] = 0.0
@@ -446,20 +435,10 @@ class FootholdPlacementReward(ManagerTermBase):
     force = contact_sensor.data.force
     assert force is not None
     # force shape: [B, 2, 3] (global frame via reduce="netforce")
-    # Apply 2-step OR contact filter so 1-step MuJoCo contact drops do not trigger
-    # spurious liftoff candidate refreshes or touchdown rewards.
-    raw_contact = foot_vertical_contact_mask(force, self.contact_force_threshold)
-    in_contact = raw_contact | self._prev_raw_contact
-    self._prev_raw_contact.copy_(raw_contact)
-
-    liftoff = self._prev_contact & ~in_contact  # [B, 2]
-    touchdown = ~self._prev_contact & in_contact  # [B, 2]
-
-    # Track per-foot air time identically to FeetAirTimeReward (incrementing before
-    # touchdown scoring compensates the 1-step OR contact_filt delay).
-    self._air_time = self._air_time + env.step_dt
-
-    foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
+    events = self._tracker.update(force, env.step_dt)
+    in_contact = self._tracker.in_contact
+    liftoff = self._tracker.liftoff
+    foot_pos_w = self._tracker.raw_site_pos_w  # [B, 2, 3]
 
     if torch.any(liftoff):
       lo_env, lo_foot = torch.where(liftoff)
@@ -537,9 +516,11 @@ class FootholdPlacementReward(ManagerTermBase):
       self._cand_valid[lo_env, lo_foot] = cand_valid
 
     reward = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-    if torch.any(touchdown):
-      td_env, td_foot = torch.where(touchdown)
-      realized = foot_pos_w[td_env, td_foot]  # [M, 3]
+    if events is not None and torch.any(~events.is_reconfirm):
+      sel = ~events.is_reconfirm
+      td_env = events.env_ids[sel]
+      td_foot = events.foot_ids[sel]
+      realized = events.raw_site_pos[sel]  # [M, 3]
       cands = self._cand_pos_w[td_env, td_foot]  # [M, K, 3]
       valid = self._cand_valid[td_env, td_foot]  # [M, K]
       fwd_xy = self._liftoff_fwd_xy[td_env, td_foot]  # [M, 2]
@@ -562,30 +543,23 @@ class FootholdPlacementReward(ManagerTermBase):
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None
       is_forward = cmd[td_env, 0] >= self.min_cmd_speed
-      air_time_ok = self._air_time[td_env, td_foot] >= (self.min_air_time_s - 1e-6)
-      # Require left-right alternation across rewarded touchdowns so a one-leg
+      air_time_ok = events.air_time[sel] >= (self.min_air_time_s - 1e-6)
+      # Require left-right alternation across rewarded confirmations so a one-leg
       # scooter/skating gait (repeatedly lifting one foot while sliding the other)
-      # cannot farm foothold reward. Only rewarded touchdowns flip _last_td_foot so
+      # cannot farm foothold reward. Only rewarded confirmations flip _last_td_foot so
       # sub-threshold chatter taps on the stance foot cannot unlock the same swing foot.
       alt_ok = self._last_td_foot[td_env] != td_foot
       rewarded = has_cand & is_forward & air_time_ok & alt_ok
       td_scale = torch.ones_like(min_dist)
       if self.climb_bonus_scale != 1.0:
-        other_foot = 1 - td_foot
-        other_in_contact = in_contact[td_env, other_foot]
-        td_z = realized[:, 2]
-        other_ref_z = torch.where(
-          other_in_contact,
-          foot_pos_w[td_env, other_foot, 2],
-          self._last_td_z[td_env, other_foot],
-        )
-        own_prev_z = self._last_td_z[td_env, td_foot]
-        has_both = self._has_last_td[td_env, td_foot] & self._has_last_td[td_env, other_foot]
-        # Strictly ascending three-level stride (z_own_prev < z_other_ref < z_touchdown):
-        # rewards true alternating k -> k+2 stair climbs without firing on flat,
-        # stairs_down, gap, platform, or same-step climbs (even with brief flight).
+        td_z = events.pos[sel, 2]
+        own_prev_z = events.own_prev_pos[sel, 2]
+        other_ref_z = events.other_ref_pos[sel, 2]
+        # Strictly ascending three-level stride (z_own_prev < z_other_ref < z_sole):
+        # rewards true alternating k -> k+2 stair climbs using settled pitch-invariant
+        # sole heights without firing on flat, stairs_down, gap, platform, or same-step.
         step_over_step_climb = (
-          has_both
+          events.both_have_prev[sel]
           & ((other_ref_z - own_prev_z) > self.climb_elev_thresh_m)
           & ((td_z - other_ref_z) > self.climb_elev_thresh_m)
         )
@@ -594,7 +568,6 @@ class FootholdPlacementReward(ManagerTermBase):
           torch.full_like(min_dist, self.climb_bonus_scale),
           td_scale,
         )
-      self._last_td_z[td_env, td_foot] = realized[:, 2]
       td_rew = torch.where(
         rewarded,
         td_scale * torch.exp(-min_dist / self.s_xz),
@@ -607,12 +580,6 @@ class FootholdPlacementReward(ManagerTermBase):
       )
       reward.index_add_(0, td_env, td_rew)
 
-    first_contact = in_contact & ~self._has_last_td
-    if torch.any(first_contact):
-      self._last_td_z = torch.where(first_contact, foot_pos_w[..., 2], self._last_td_z)
-    self._has_last_td |= in_contact
-    self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
-    self._prev_contact.copy_(in_contact)
-    # Divide by step_dt so touchdown foothold placement is a dt-invariant impulse under
+    # Divide by step_dt so confirmed foothold placement is a dt-invariant impulse under
     # scale_rewards_by_dt=True.
     return reward / env.step_dt

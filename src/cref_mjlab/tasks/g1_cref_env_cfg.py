@@ -463,6 +463,8 @@ def make_g1_cref_env_cfg(
         "max_cmd_wz": 0.3,
         "min_air_time_s": 0.10,
         "force_threshold": 5.0,
+        "confirm_force_n": 100.0,
+        "vertical_force_ratio": 1.5,
       },
     ),
     "flat_gait_symmetry": RewardTermCfg(
@@ -514,6 +516,9 @@ def make_g1_cref_env_cfg(
         "forward_margin_max": 0.15,
         "climb_bonus_scale": 3.0,
         "climb_elev_thresh_m": 0.035,
+        "contact_force_threshold": 5.0,
+        "confirm_force_n": 100.0,
+        "vertical_force_ratio": 1.5,
         "min_points_per_window": 21,
         "debug_vis": False,
       },
@@ -654,6 +659,8 @@ def make_g1_cref_env_cfg(
         "min_cmd_vx": 0.3,
         "min_air_time_s": 0.10,
         "force_threshold": 5.0,
+        "confirm_force_n": 100.0,
+        "vertical_force_ratio": 1.5,
       },
     )
     curriculum = {

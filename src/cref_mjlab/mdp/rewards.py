@@ -14,6 +14,10 @@ from mjlab.tasks.velocity.mdp import UniformVelocityCommand
 from mjlab.utils.lab_api.math import quat_apply_inverse, wrap_to_pi
 from mjlab.utils.lab_api.string import resolve_matching_names_values
 
+from cref_mjlab.mdp.stance_foothold import (
+  StanceFootholdTracker,
+  foot_vertical_contact_mask,
+)
 from cref_mjlab.robots.g1 import (
   ALL_JOINT_NAMES,
   ANKLE_X_JOINT_NAMES,
@@ -46,15 +50,6 @@ _ASSET_ID_CACHE: WeakKeyDictionary[
   Entity, dict[tuple[Literal["joint", "body", "site"], tuple[str, ...]], list[int]]
 ] = WeakKeyDictionary()
 _LOWER_VEL_MAX_CACHE: dict[torch.device, torch.Tensor] = {}
-
-
-def foot_vertical_contact_mask(force: torch.Tensor, threshold: float) -> torch.Tensor:
-  """Return [B, 2] boolean contact mask using |F_z| > threshold.
-
-  MuJoCo ContactSensor with ``reduce="netforce"`` reports primary->terrain reaction
-  forces whose vertical component is negative under downward gravity load.
-  """
-  return torch.abs(force[:, :, 2]) > threshold
 
 
 _KIND_TO_FINDER = {
@@ -1072,12 +1067,12 @@ class VariablePosturePenalty(ManagerTermBase):
 
 
 class SameStepPenalty(ManagerTermBase):
-  """dt-compensated touchdown penalty when a landing foot fails to overtake the stance foot.
+  """dt-compensated confirmed-stance penalty when a foot fails to overtake the stance foot.
 
-  Penalizes same-step stair climbing/descending (both feet landing side-by-side on the
-  same tread) during forward walking (``v_x_cmd >= min_cmd_vx``) while leaving normal
-  alternating strides (overtake ``>= min_overtake_m``), standing, and in-place turning
-  unaffected.
+  Evaluates footholds upon settled vertical support confirmation (via
+  ``StanceFootholdTracker``) so vertical-riser brushes/kicks, brief post-scrape bounces,
+  toe-first pitched contacts, and stair-nosing slip-downs cannot disguise same-step stair
+  landings, while leaving alternating strides, standing, and in-place turning unaffected.
   """
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv) -> None:
@@ -1092,64 +1087,53 @@ class SameStepPenalty(ManagerTermBase):
     self.max_cmd_wz: float = float(params.get("max_cmd_wz", 0.3))
     self.min_air_time_s: float = float(params.get("min_air_time_s", 0.10))
     self.force_threshold: float = float(params.get("force_threshold", 5.0))
+    self.confirm_force_n: float = float(params.get("confirm_force_n", 100.0))
+    self.vertical_force_ratio: float = float(params.get("vertical_force_ratio", 1.5))
 
     self.robot: Entity = env.scene["robot"]
-    site_ids, _ = self.robot.find_sites(
-      ("left_foot_center", "right_foot_center"), preserve_order=True
+    self._tracker = StanceFootholdTracker(
+      self.robot,
+      self.num_envs,
+      self.device,
+      force_threshold=self.force_threshold,
+      confirm_force_n=self.confirm_force_n,
+      vertical_force_ratio=self.vertical_force_ratio,
+      slip_reconfirm_thresh_m=self.stair_elev_thresh_m,
+      min_new_swing_air_time_s=self.min_air_time_s,
     )
-    self.foot_site_ids = torch.tensor(site_ids, dtype=torch.long, device=self.device)
-    self._prev_raw_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
-    self._prev_contact = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
-    self._air_time = torch.zeros(self.num_envs, 2, dtype=torch.float32, device=self.device)
-    self._last_td_pos = torch.zeros(self.num_envs, 2, 3, dtype=torch.float32, device=self.device)
-    self._has_ever_contacted = torch.zeros(self.num_envs, 2, dtype=torch.bool, device=self.device)
+    self._stride_shortfall = torch.zeros(
+      self.num_envs, 2, dtype=torch.float32, device=self.device
+    )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
-    self._prev_raw_contact[env_ids] = False
-    self._prev_contact[env_ids] = False
-    self._air_time[env_ids] = 0.0
-    self._last_td_pos[env_ids] = 0.0
-    self._has_ever_contacted[env_ids] = False
+    self._tracker.reset(env_ids)
+    self._stride_shortfall[env_ids] = 0.0
 
   def __call__(self, env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
     del kwargs
     sensor: ContactSensor = env.scene[self.sensor_name]
     force = sensor.data.force
     assert force is not None
-    raw_contact = foot_vertical_contact_mask(force, self.force_threshold)
-    in_contact = raw_contact | self._prev_raw_contact
-    self._prev_raw_contact.copy_(raw_contact)
-
-    touchdown = ~self._prev_contact & in_contact
-    self._air_time = self._air_time + env.step_dt
-
-    foot_pos_w = self.robot.data.site_pos_w[:, self.foot_site_ids]  # [B, 2, 3]
+    events = self._tracker.update(force, env.step_dt)
+    self._stride_shortfall = torch.where(
+      self._tracker.stride_reset_mask,
+      torch.zeros_like(self._stride_shortfall),
+      self._stride_shortfall,
+    )
 
     penalty = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-    if torch.any(touchdown):
-      td_env, td_foot = torch.where(touchdown)
-      other_foot = 1 - td_foot
-      other_in_contact = in_contact[td_env, other_foot]
-      air_ok = self._air_time[td_env, td_foot] >= (self.min_air_time_s - 1e-6)
-      ever_ok = self._has_ever_contacted[td_env, td_foot] & self._has_ever_contacted[
-        td_env, other_foot
-      ]
+    if events is not None:
+      td_env = events.env_ids
+      td_foot = events.foot_ids
+      air_ok = events.air_time >= (self.min_air_time_s - 1e-6)
 
       cmd = env.command_manager.get_command(self.command_name)
       assert cmd is not None
       fwd_cmd_ok = cmd[td_env, 0] >= self.min_cmd_vx
 
-      # Use current stance position when the other foot is planted (catching double-support
-      # and simultaneous bunny-hops), or fall back to its last landed foothold when airborne
-      # (blocking 20 ms pre-touchdown hop-swap evasion).
-      other_ref_pos = torch.where(
-        other_in_contact.unsqueeze(-1),
-        foot_pos_w[td_env, other_foot],
-        self._last_td_pos[td_env, other_foot],
-      )
-      delta_xy = foot_pos_w[td_env, td_foot, :2] - other_ref_pos[:, :2]
+      delta_xy = events.pos[:, :2] - events.other_ref_pos[:, :2]
       qw, qx, qy, qz = self.robot.data.root_link_quat_w[td_env].unbind(dim=-1)
       fwd_xy = torch.stack(
         [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz)], dim=-1
@@ -1157,12 +1141,12 @@ class SameStepPenalty(ManagerTermBase):
       fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
       overtake = (delta_xy * fwd_xy).sum(dim=-1)
 
-      # When a foot climbs up (> stair_elev_thresh_m) yet lands at the same elevation as
-      # the other foot's reference foothold, require stair_min_overtake_m (0.20 m) so
+      # When a foot climbs up (> stair_elev_thresh_m) yet settles at the same elevation
+      # as the other foot's reference foothold, require stair_min_overtake_m (0.20 m) so
       # staggering on a 30 cm tread cannot bypass the penalty, without affecting flat/gap/down.
-      td_z = foot_pos_w[td_env, td_foot, 2]
-      own_prev_z = self._last_td_pos[td_env, td_foot, 2]
-      other_ref_z = other_ref_pos[:, 2]
+      td_z = events.pos[:, 2]
+      own_prev_z = events.own_prev_pos[:, 2]
+      other_ref_z = events.other_ref_pos[:, 2]
       climbed_same_elev = ((td_z - own_prev_z) > self.stair_elev_thresh_m) & (
         torch.abs(td_z - other_ref_z) < self.stair_elev_thresh_m
       )
@@ -1176,17 +1160,13 @@ class SameStepPenalty(ManagerTermBase):
       # Exempt inner-foot landings during sharp curved turns (|wz_cmd| >= max_cmd_wz) on
       # non-climbing steps, while always keeping climb-up same-step enforcement active.
       wz_ok = climbed_same_elev | (torch.abs(cmd[td_env, 2]) < self.max_cmd_wz)
-      active = air_ok & ever_ok & fwd_cmd_ok & wz_ok
-      td_pen = torch.where(active, shortfall, torch.zeros_like(shortfall))
+      active = air_ok & events.both_have_prev & fwd_cmd_ok & wz_ok
+      eff_shortfall = torch.where(active, shortfall, torch.zeros_like(shortfall))
+      prev_paid = self._stride_shortfall[td_env, td_foot]
+      td_pen = torch.clamp(eff_shortfall - prev_paid, min=0.0)
+      self._stride_shortfall[td_env, td_foot] = torch.maximum(prev_paid, eff_shortfall)
       penalty.index_add_(0, td_env, td_pen)
-      self._last_td_pos[td_env, td_foot] = foot_pos_w[td_env, td_foot]
 
-    first_contact = in_contact & ~self._has_ever_contacted
-    if torch.any(first_contact):
-      self._last_td_pos = torch.where(first_contact.unsqueeze(-1), foot_pos_w, self._last_td_pos)
-    self._has_ever_contacted |= in_contact
-    self._air_time = torch.where(in_contact, torch.zeros_like(self._air_time), self._air_time)
-    self._prev_contact.copy_(in_contact)
     return penalty / env.step_dt
 
 

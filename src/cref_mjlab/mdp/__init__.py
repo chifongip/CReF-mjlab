@@ -35,8 +35,10 @@ from cref_mjlab.mdp.rewards import (
   torso_ang_vel_xy_l2,
   torso_orientation_exp,
 )
+from cref_mjlab.mdp.stance_foothold import ConfirmEvents, StanceFootholdTracker
 
 __all__ = [
+  "ConfirmEvents",
   "FeetAirTimeReward",
   "FeetContactReward",
   "FeetSwingClearanceReward",
@@ -48,6 +50,7 @@ __all__ = [
   "G1LowerBodyPdAction",
   "G1LowerBodyPdActionCfg",
   "SameStepPenalty",
+  "StanceFootholdTracker",
   "VariablePosturePenalty",
   "action_smoothness_l2",
   "ang_vel_tracking_exp",
