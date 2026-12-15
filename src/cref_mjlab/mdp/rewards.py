@@ -519,6 +519,9 @@ def base_height_exp(
   sensor_name: str = "feet_ground_contact",
   target_height: float = TARGET_BASE_HEIGHT,
   flat_target_height: float | None = None,
+  standing_target_height: float | None = None,
+  command_name: str = "twist",
+  u_s: float = 0.1,
   ray_sensor_name: str | None = "terrain_scan",
   flat_height_tol: float = 0.04,
   sigma: float = 0.02,
@@ -527,9 +530,13 @@ def base_height_exp(
 ) -> torch.Tensor:
   """Base height above supporting feet exp(-(rel_h - target)^2 / sigma) (Eq. 5 G1 adapt).
 
-  When ``flat_target_height`` is provided and ``ray_sensor_name`` reports verified flat
-  terrain, switches target height from ``target_height`` (obstacle crouch headroom) to
-  ``flat_target_height`` so nominal standing/walking aligns with ``default_joint_pos``.
+  Follows the same 3-regime hierarchy as ``VariablePosturePenalty``:
+  - ``standing`` (``||u_cmd|| < u_s`` when ``standing_target_height`` is provided):
+    switches target height to ``standing_target_height`` (aligned with ``STANDING_POSE_REF``)
+    so standing height never conflicts with upright posture holding.
+  - ``flat`` (moving on verified flat terrain via ``ray_sensor_name`` when
+    ``flat_target_height`` is provided): switches to ``flat_target_height``.
+  - ``rough`` (moving on obstacles): uses ``target_height`` for crouch headroom.
   """
   asset: Entity = env.scene[asset_cfg.name]
   body_ids = _resolve_entity_ids(
@@ -548,15 +555,24 @@ def base_height_exp(
     fallback_z,
   )
   rel_h = asset.data.root_link_pos_w[:, 2] - z_supp
-  eff_target: torch.Tensor | float = target_height
+  eff_target = torch.full_like(rel_h, target_height)
   if flat_target_height is not None and ray_sensor_name is not None:
     is_flat = _is_flat_terrain(env, ray_sensor_name, flat_height_tol)
     if is_flat is not None:
       eff_target = torch.where(
         is_flat,
         torch.full_like(rel_h, flat_target_height),
-        torch.full_like(rel_h, target_height),
+        eff_target,
       )
+  if standing_target_height is not None:
+    cmd = env.command_manager.get_command(command_name)
+    assert cmd is not None
+    is_standing = torch.norm(cmd, dim=-1) < u_s
+    eff_target = torch.where(
+      is_standing,
+      torch.full_like(rel_h, standing_target_height),
+      eff_target,
+    )
   return torch.exp(-torch.square(rel_h - eff_target) / sigma)
 
 

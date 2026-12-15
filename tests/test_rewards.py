@@ -1376,6 +1376,73 @@ def test_variable_posture_three_modes_and_terrain_adaptive_base_height() -> None
   assert bh_at_70[2].item() == pytest.approx(1.0, abs=1e-6)
   assert bh_at_70[1].item() == pytest.approx(math.exp(-(0.04**2) / 0.02), abs=1e-5)
 
+  # 3-mode base_height_exp: standing (env 0) peaks at 0.7492 m even on rough terrain,
+  # while flat walking (env 1) and in-place turning (env 3) peak at 0.72 m and rough (env 2) at 0.70 m.
+  robot.data.root_link_pos_w[:, 2] = 0.7492
+  bh_stand = base_height_exp(
+    mock_env,  # type: ignore[arg-type]
+    target_height=0.70,
+    flat_target_height=0.72,
+    standing_target_height=0.7492,
+    command_name="twist",
+    u_s=0.1,
+    ray_sensor_name="terrain_scan",
+    sigma=0.02,
+  )
+  assert bh_stand[0].item() == pytest.approx(1.0, abs=1e-6)
+  assert bh_stand[1].item() == pytest.approx(math.exp(-((0.7492 - 0.72) ** 2) / 0.02), abs=1e-5)
+  assert bh_stand[2].item() == pytest.approx(math.exp(-((0.7492 - 0.70) ** 2) / 0.02), abs=1e-5)
+  assert bh_stand[3].item() == pytest.approx(math.exp(-((0.7492 - 0.72) ** 2) / 0.02), abs=1e-5)
+
+  # Standing on rough terrain still targets 0.7492 m (standing takes precedence over rough).
+  saved_scan_env0 = scan.data.hit_pos_w[0].clone()
+  scan.data.hit_pos_w[0] = scan.data.hit_pos_w[2]
+  bh_stand_rough = base_height_exp(
+    mock_env,  # type: ignore[arg-type]
+    target_height=0.70,
+    flat_target_height=0.72,
+    standing_target_height=0.7492,
+    command_name="twist",
+    u_s=0.1,
+    ray_sensor_name="terrain_scan",
+    sigma=0.02,
+  )
+  assert bh_stand_rough[0].item() == pytest.approx(1.0, abs=1e-6)
+  scan.data.hit_pos_w[0] = saved_scan_env0
+
+  # Verify standing std_standing in g1_cref_env_cfg does not saturate at walking crouch refs.
+  from cref_mjlab.robots.g1 import (
+    FLAT_WALK_POSE_REF,
+    LOWER_BODY_JOINT_NAMES,
+    ROUGH_WALK_POSE_REF,
+    STANDING_POSE_REF,
+    TARGET_STANDING_BASE_HEIGHT,
+  )
+  from cref_mjlab.tasks.g1_cref_env_cfg import make_g1_cref_env_cfg
+
+  full_cfg = make_g1_cref_env_cfg(play=False)
+  assert full_cfg.rewards["base_height"].params["standing_target_height"] == pytest.approx(
+    TARGET_STANDING_BASE_HEIGHT
+  )
+  std_stand = full_cfg.rewards["pose"].params["std_standing"]
+  import re
+
+  def _lookup_std(jname: str) -> float:
+    for pat, val in std_stand.items():
+      if re.fullmatch(pat, jname):
+        return float(val)
+    raise AssertionError(f"Unmatched joint {jname}")
+
+  for ref_pose in (FLAT_WALK_POSE_REF, ROUGH_WALK_POSE_REF):
+    mean_norm_sq = sum(
+      ((ref_pose[j] - STANDING_POSE_REF[j]) / _lookup_std(j)) ** 2
+      for j in LOWER_BODY_JOINT_NAMES
+    ) / len(LOWER_BODY_JOINT_NAMES)
+    assert math.exp(-mean_norm_sq) > 0.15, (
+      f"std_standing saturates (exp(-M)={math.exp(-mean_norm_sq):.3e}); "
+      "standing policy can trap in crouched local minimum"
+    )
+
 
 def test_settled_stance_foothold_tracker_defeats_riser_brush_kick_pitch_and_slip() -> None:
   """Verify 5-layer settled-stance confirmation defeats riser brush, hard kick, pitch, and slip."""

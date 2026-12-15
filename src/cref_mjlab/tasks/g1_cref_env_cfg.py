@@ -77,6 +77,7 @@ from cref_mjlab.robots.g1 import (
   ROUGH_WALK_POSE_REF,
   STANDING_POSE_REF,
   TARGET_FLAT_BASE_HEIGHT,
+  TARGET_STANDING_BASE_HEIGHT,
   make_g1_cfg,
 )
 from cref_mjlab.sensors import (
@@ -340,6 +341,9 @@ def make_g1_cref_env_cfg(
       params={
         "sensor_name": "feet_ground_contact",
         "flat_target_height": TARGET_FLAT_BASE_HEIGHT,
+        "standing_target_height": TARGET_STANDING_BASE_HEIGHT,
+        "command_name": "twist",
+        "u_s": 0.1,
         "ray_sensor_name": "terrain_scan",
         "flat_height_tol": 0.04,
         "sigma": 0.02,
@@ -428,7 +432,15 @@ def make_g1_cref_env_cfg(
         "target_pos_standing": STANDING_POSE_REF,
         "target_pos_flat": FLAT_WALK_POSE_REF,
         "target_pos_rough": ROUGH_WALK_POSE_REF,
-        "std_standing": {r".*": 0.05},
+        "std_standing": {
+          r".*_hip_pitch_joint": 0.20,
+          r".*_hip_roll_joint": 0.12,
+          r".*_hip_yaw_joint": 0.12,
+          r".*_knee_joint": 0.20,
+          r".*_ankle_pitch_joint": 0.20,
+          r".*_ankle_roll_joint": 0.12,
+          r"waist_.*_joint": 0.12,
+        },
         "std_flat": {
           r".*_hip_pitch_joint": 0.50,
           r".*_hip_roll_joint": 0.15,
